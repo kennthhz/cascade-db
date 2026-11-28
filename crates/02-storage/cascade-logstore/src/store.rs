@@ -37,6 +37,8 @@ use cascade_wal_format::walk;
 use crate::frame::{self, Extent, ExtentKind, FrameHeader, FRAME_HEADER_LEN, PAD};
 use crate::manifest::{self, ExtentRun, Manifest, StreamPosition};
 
+use cascade_rt_api::Rt;
+
 /// 64 MiB — the segment size (§5.2; a starting value, §11 item 5).
 const SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 /// DRR quantum (§5.4, default 64 KiB).
@@ -226,8 +228,13 @@ pub struct LogStore<D: BlockDevice + 'static> {
     /// Flush leadership (§5.4 item 4): at most one frame composed-to-
     /// published per stream at a time.
     flush_leader: std::sync::atomic::AtomicBool,
+    /// A background flusher task owns the flushing (§5.4's production
+    /// shape, started by [`LogStore::start_flusher`]): `flush_until`
+    /// parks instead of inline-flushing, and durability advances within
+    /// the flusher's window with no waiter at all.
+    flusher_running: std::sync::atomic::AtomicBool,
     /// This store's own handle, for subscriptions (which must outlive
-    /// the `&self` that spawned them).
+    /// the `&self` that spawned them) and the flusher task.
     me: OnceLock<std::sync::Weak<LogStore<D>>>,
 }
 
@@ -366,6 +373,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             inner: Mutex::new(inner),
             me: OnceLock::new(),
             flush_leader: std::sync::atomic::AtomicBool::new(false),
+            flusher_running: std::sync::atomic::AtomicBool::new(false),
         });
         let _ = store.me.set(Arc::downgrade(&store));
         store.write_manifest().await?;
@@ -435,13 +443,71 @@ impl<D: BlockDevice + 'static> LogStore<D> {
         Ok(())
     }
 
+    /// Starts the per-stream flusher task (§5.4's production shape) on
+    /// `rt` — the injected runtime, so the store never spawns a thread or
+    /// picks a core itself (Rule 4). Every `window`, the task drains
+    /// whatever is staged into one frame: a commit's durability then
+    /// advances without any waiter of its own, and a waiter's park is
+    /// bounded by the window — the group-commit delay (§5.4 item 5).
+    ///
+    /// While a flusher runs, `flush_until` stops inline-flushing (the
+    /// background task owns the flushing; ownership is what makes the
+    /// window the latency bound) — the store's own control-op flushes
+    /// (`open_writer`, `create_scope`, `drop_scope`) stay synchronous,
+    /// because their durability is their contract (§4.3 promise 1).
+    ///
+    /// The task holds the store through a `Weak`: the last strong handle
+    /// dropping ends the task on its next wake. Fire-and-forget per the
+    /// `Rt` contract; nothing here joins it.
+    pub fn start_flusher(&self, rt: Arc<dyn Rt>, window: std::time::Duration) {
+        self.flusher_running.store(true, Ordering::Release);
+        let weak = self
+            .me
+            .get()
+            .expect("start_flusher on a live store")
+            .clone();
+        let rt_for_task = Arc::clone(&rt);
+        let task: cascade_types::LocalBoxFuture<'static, ()> = Box::pin(async move {
+            let rt = rt_for_task;
+            loop {
+                let Some(store) = weak.upgrade() else {
+                    return; // the store is gone; so is this task
+                };
+                rt.sleep(window).await;
+                if store.anything_staged() {
+                    // A failed frame has already failed its scopes (S19):
+                    // appends refuse, waiters wake, and nothing is staged —
+                    // the loop keeps ticking harmlessly until the store is
+                    // reopened. Never propagate: a dead flusher task would
+                    // strand every future waiter with no inline fallback.
+                    if let Err(_e) = store.flush_some().await {
+                        cascade_telemetry::log(
+                            cascade_telemetry::Level::Warn,
+                            "logstore_flusher_frame_failed",
+                            &[],
+                        );
+                    }
+                }
+                drop(store);
+            }
+        });
+        rt.spawn_local(task);
+    }
+
+    /// Whether any work is waiting to be flushed (record groups or
+    /// control ops) — the flusher's tick predicate.
+    fn anything_staged(&self) -> bool {
+        let inner = self.inner.lock().expect("store lock");
+        !inner.staged_controls.is_empty()
+            || inner.scopes.values().any(|s| !s.staged.is_empty())
+    }
+
     /// Builds and persists one frame from the staged queues (inline flush,
     /// §4.3: waiting triggers it). Gated by a flush leadership CAS (§5.4
     /// item 4: at most one frame written but not yet synced per stream) —
     /// a concurrent caller yields immediately; its `flush_until` loop
     /// retries after the leader publishes.
-    async fn flush_some(&self) -> Result<(), StoreError> {
-        if self
+    async fn flush_some(&self) -> Result<(), StoreError> {        if self
             .flush_leader
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -1185,6 +1251,11 @@ impl<D: BlockDevice + 'static> LogStore<D> {
     }
 
     async fn flush_until(&self, scope: ScopeId, lsn: Lsn) -> Result<(), StoreError> {
+        // §5.4's production shape: a running background flusher owns the
+        // flushing — waiters park and are woken by the publish; the park
+        // latency is the window (the group-commit delay). The flag never
+        // clears (a flusher dies only with the store itself).
+        let background = self.flusher_running.load(Ordering::Acquire);
         loop {
             {
                 let inner = self.inner.lock().expect("store lock");
@@ -1203,8 +1274,12 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 let inner = self.inner.lock().expect("store lock");
                 inner.scopes.get(&scope).map(|s| s.durable).unwrap_or(Lsn(0))
             };
-            // Waiting is what triggers a flush (§4.3).
-            self.flush_some().await?;
+            if !background {
+                // Waiting is what triggers a flush (§4.3). With a
+                // background flusher this would race it for nothing —
+                // the flusher's window IS the latency bound.
+                self.flush_some().await?;
+            }
             let (after, appended) = {
                 let inner = self.inner.lock().expect("store lock");
                 (
@@ -1224,8 +1299,8 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                     return Err(StoreError::Gap { expected: appended });
                 }
                 // No progress and no failure: the request reaches past
-                // everything staged — park until another task's flush
-                // wakes us (a single-task suite never reaches here).
+                // everything staged — park until a flush publishes (a
+                // background flusher's, or another task's inline one).
                 futures_lite::future::poll_fn(|cx| {
                     let mut inner = self.inner.lock().expect("store lock");
                     if let Some(s) = inner.scopes.get_mut(&scope) {
@@ -1237,14 +1312,17 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                         if s.durable >= lsn {
                             return Poll::Ready(());
                         }
-                        // This waiter's own bytes are still staged — it
-                        // must flush again rather than sleep: the flush
-                        // it lost the leadership race for may have
-                        // snapshotted before its append, and every other
-                        // flusher on this scope may be on its way out.
-                        // Sleeping here is how a writer parks forever
-                        // once the other writers stop.
-                        if !s.staged.is_empty() {
+                        // This waiter's own bytes are still staged —
+                        // without a background flusher it must flush
+                        // again rather than sleep: the flush it lost the
+                        // leadership race for may have snapshotted before
+                        // its append, and every other flusher on this
+                        // scope may be on its way out. Sleeping here is
+                        // how a writer parks forever once the other
+                        // writers stop. WITH a background flusher the
+                        // staged bytes are covered within the window —
+                        // the publish wakes us — so sleeping is correct.
+                        if !background && !s.staged.is_empty() {
                             return Poll::Ready(());
                         }
                         s.waiters.push((lsn, cx.waker().clone()));
@@ -1534,6 +1612,17 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             .get(&scope)
             .map(|s| s.cache_from)
             .ok_or(StoreError::UnknownScope(scope))
+    }
+
+    /// Frames written to the shared stream so far (§5.4 diagnostic): the
+    /// group-commit tests read the delta across a window.
+    pub fn frames_written(&self) -> u64 {
+        let inner = self.inner.lock().expect("store lock");
+        inner
+            .streams
+            .get(&STREAM)
+            .map(|s| s.next_frame_seq)
+            .unwrap_or(0)
     }
 }
 
