@@ -7,6 +7,7 @@
 pub mod drr;
 pub mod frame;
 pub mod manifest;
+pub mod pending;
 pub mod store;
 
 pub use store::{Config, LogStore, DEFAULT_CACHE_CAP};

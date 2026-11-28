@@ -132,7 +132,7 @@ struct ScopeState {
     appended: Lsn,
     staged: VecDeque<PendingGroup>,
     deficit: usize,
-    waiters: Vec<(Lsn, Waker)>,
+    waiters: crate::pending::WaiterList<Lsn>,
     holders: HashMap<RetentionHolder, Lsn>,
     /// The extent index: located LSN ranges (§5.3), rebuilt by the scan.
     runs: Vec<ExtentRun>,
@@ -155,7 +155,7 @@ impl Default for ScopeState {
             appended: Lsn(0),
             staged: VecDeque::new(),
             deficit: 0,
-            waiters: Vec::new(),
+            waiters: crate::pending::WaiterList::new(),
             holders: HashMap::new(),
             runs: Vec::new(),
             spans: Vec::new(),
@@ -852,10 +852,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 }
             }
             for s in inner.scopes.values_mut() {
-                let waiters = std::mem::take(&mut s.waiters);
-                for (_, w) in waiters {
-                    w.wake();
-                }
+                s.waiters.wake_all();
             }
         }
         Ok(())
@@ -883,7 +880,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             inner
                 .scopes
                 .values_mut()
-                .flat_map(|s| std::mem::take(&mut s.waiters).into_iter().map(|(_, w)| w))
+                .flat_map(|s| s.waiters.take_all().into_iter().map(|(_, w)| w))
                 .collect()
         };
         for w in waiters {
@@ -1511,7 +1508,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                         if !background && !s.staged.is_empty() {
                             return Poll::Ready(());
                         }
-                        s.waiters.push((lsn, cx.waker().clone()));
+                        s.waiters.register(lsn, cx.waker().clone());
                     } else {
                         return Poll::Ready(());
                     }
@@ -2056,7 +2053,7 @@ impl<D: BlockDevice + 'static> LogSubscription for StoreSubscription<D> {
                         if self.pos < s.durable {
                             return Poll::Ready(());
                         }
-                        s.waiters.push((self.pos, cx.waker().clone()));
+                        s.waiters.register(self.pos, cx.waker().clone());
                     } else {
                         // The scope is gone: report it through the loop.
                         return Poll::Ready(());
@@ -2121,10 +2118,7 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
                 let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
                 // Fence every epoch at once.
                 s.epoch = Epoch(u64::MAX);
-                let waiters = std::mem::take(&mut s.waiters);
-                for (_, w) in waiters {
-                    w.wake();
-                }
+                s.waiters.wake_all();
                 if s.holders.is_empty() {
                     inner.scopes.remove(&scope);
                 } else {

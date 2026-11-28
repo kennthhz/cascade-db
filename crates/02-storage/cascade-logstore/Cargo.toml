@@ -17,6 +17,14 @@ crc32fast           = { workspace = true }
 cascade-telemetry   = { workspace = true }
 futures-lite        = { workspace = true }
 
+[features]
+# Model-checking of the commit path's shared protocol (§5.4, Rule 11):
+# `cargo test -p cascade-logstore --features loom --test pending_loom`.
+# Off by default — exhaustive exploration is not workspace-gate work.
+# (`loom` itself is a plain dev-dependency; dev-deps cannot be optional.)
+loom = []
+
 [dev-dependencies]
 futures-lite = { workspace = true }
 static_assertions = { workspace = true }
+loom            = "0.7"
