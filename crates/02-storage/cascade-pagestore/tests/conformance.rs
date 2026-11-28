@@ -21,7 +21,7 @@ mod common;
 use std::sync::Arc;
 
 use cascade_logstore::LogStore;
-use cascade_pagestore::{Config, PageData, PageSet, PageStore, RedoPlan};
+use cascade_pagestore::{Config, PageData, PageSet, PageStore, RedoPlan, Route};
 use cascade_storage_api::conformance::{page_source_suite, PageStoreHarness};
 use cascade_storage_api::fake::MemBlockDevice;
 use cascade_storage_api::log_source::LogSource;
@@ -42,42 +42,65 @@ use futures_lite::future::block_on;
 struct ToyPlan;
 
 impl RedoPlan for ToyPlan {
-    fn apply<'a>(
+    /// Routing: a HEAP_INSERT's cell names its page; anything else is
+    /// page-neutral. The cell's own length is the fill length (this toy
+    /// apply writes in place, costing no free space — the fill length
+    /// feeds only the real plan's sequential-fill cursor).
+    fn route<'a>(
         &'a self,
-        pages: &'a mut dyn PageSet,
+        _pages: &'a dyn PageSet,
         rec: &'a WalRecord,
-        start: Lsn,
-    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        _start: Lsn,
+    ) -> LocalBoxFuture<'a, Result<Option<Route>, StoreError>> {
         Box::pin(async move {
             let WalRecord::HeapInsert { segment, cell, .. } = rec else {
-                return Ok(());
+                return Ok(None);
             };
-            let scope = pages.scope();
             if cell.len() < 4 {
                 return Err(StoreError::Corruption {
                     what: CorruptionSite::LogFrame {
-                        scope,
-                        at: start,
+                        scope: ScopeId(0),
+                        at: _start,
                     },
                 });
             }
             let page_no = u32::from_le_bytes(cell[..4].try_into().expect("4 bytes"));
-            let key = PageKey {
-                segment: *segment,
-                page_no,
-            };
-            let mut page = match pages.get(key).await? {
-                Some(page) => page,
-                None => PageData::zero(),
-            };
-            if page.page_lsn > start {
-                return Ok(()); // already applied (S17)
-            }
-            let content = &cell[4..];
-            page.image[..content.len()].copy_from_slice(content);
-            page.page_lsn = Lsn(start.0 + encoded_len(rec) as u64);
-            pages.put(key, page).await
+            Ok(Some(Route {
+                page: PageKey {
+                    segment: *segment,
+                    page_no,
+                },
+                fill_len: 0,
+            }))
         })
+    }
+
+    /// Apply: the toy contract, onto an image (the materializer's and the
+    /// read-slice's half).
+    fn apply_to_image(
+        &self,
+        page: &mut PageData,
+        rec: &WalRecord,
+        start: Lsn,
+        scope: ScopeId,
+        key: PageKey,
+    ) -> Result<(), StoreError> {
+        let WalRecord::HeapInsert { cell, .. } = rec else {
+            return Ok(());
+        };
+        if cell.len() < 4 {
+            return Err(StoreError::Corruption {
+                what: CorruptionSite::LogFrame { scope, at: start },
+            });
+        }
+        if page.page_lsn > start {
+            return Ok(()); // already applied (S17)
+        }
+        let content = &cell[4..];
+        page.image[..content.len()].copy_from_slice(content);
+        page.page_lsn = Lsn(start.0 + encoded_len(rec) as u64);
+        let _ = key;
+        Ok(())
     }
 }
 

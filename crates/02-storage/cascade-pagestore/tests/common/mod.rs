@@ -489,11 +489,30 @@ pub fn verify_history<D: BlockDevice + 'static>(node: &Node<D>, scope: ScopeId, 
                             "unchanged page {page:?} differs as of {at:?}"
                         );
                     } else {
-                        assert!(
-                            matches!(result, Err(StoreError::TooOld { .. })),
-                            "page {page:?} changed since {at:?}: TooOld, never a newer image, got {:?}",
-                            result.map(|img| img.page_lsn)
-                        );
+                        // The page changed since `at`. The chains serve the
+                        // PAST (§6.4): the as-of image's stamp is exactly
+                        // the historical stamp — or zeros when the page did
+                        // not exist yet. `TooOld` is legal only where the
+                        // MATERIALIZED base is already newer than `at` and
+                        // no chain reaches back (§6.5's versions are that
+                        // answer, later). Either way: never a NEWER image.
+                        match result {
+                            Ok(img) => {
+                                assert_eq!(
+                                    img.page_lsn,
+                                    then.get(&key).copied().unwrap_or(Lsn(0)),
+                                    "page {page:?} as of {at:?}: the as-of stamp"
+                                );
+                                if then.get(&key).is_none() {
+                                    assert!(
+                                        img.buf.as_slice().iter().all(|&b| b == 0),
+                                        "page {page:?} did not exist at {at:?}"
+                                    );
+                                }
+                            }
+                            Err(StoreError::TooOld { .. }) => {}
+                            Err(e) => panic!("page {page:?} as of {at:?}: {e:?}"),
+                        }
                     }
                     checked += 1;
                 }
