@@ -25,6 +25,15 @@
 use cascade_page::{is_initialized, parse_cell, PageView, SLOTS_BASE};
 use cascade_redo::{apply_record, ApplyOutcome, RedoError, SegmentFill};
 use cascade_storage_api::{CorruptionSite, PageKey, StoreError};
+
+/// The routing cursor's answer: the open page, its base image, its
+/// pending chain's fill lengths — one consistent read (see
+/// [`PageSet::routing_cursor`]).
+pub type RoutingCursor = (
+    Option<PageNo>,
+    Option<PageData>,
+    Vec<usize>,
+);
 use cascade_types::{LocalBoxFuture, Lsn, PageNo, PAGE_SIZE, ScopeId, SegmentId};
 use cascade_wal_format::WalRecord;
 
@@ -58,20 +67,21 @@ pub trait PageSet {
     /// The scope whose pages these are.
     fn scope(&self) -> ScopeId;
 
-    /// The highest-numbered page the store holds for `segment`, in memory
-    /// or on disk. Under sequential fill that is the segment's open page.
-    fn high_page(&self, segment: SegmentId) -> Option<PageNo>;
-
-    /// A page's current contents — its BASE image, the replay through the
-    /// materialized LSN — from memory or from disk; `None` for a page no
-    /// record has ever touched. Pending chains are NOT included; the
-    /// caller folds them in where they belong.
-    fn get<'a>(&'a self, key: PageKey) -> LocalBoxFuture<'a, Result<Option<PageData>, StoreError>>;
-
-    /// The pending chain of `page`, as each record's fill length, in
-    /// chain order — what the fill cursor adds to the base header when a
-    /// route derives the segment's open-page cursor.
-    fn pending_cell_lens(&self, page: PageKey) -> Vec<usize>;
+    /// The segment's routing cursor in ONE consistent read: the open page
+    /// (the highest the store holds, in memory or on disk), that page's
+    /// BASE image, and its pending chain's fill lengths in order. One
+    /// read, because a flush's publish folds the chain prefix into the
+    /// base ATOMICALLY — a cursor assembled from split reads could
+    /// double-count the fold (stale pending over a fresh base) or
+    /// under-count it (fresh pending over a stale base), and both are
+    /// mis-routes: onto a full page (SpillRequired at materialize) or
+    /// onto a fresh one while the open page had room (the quiet kind).
+    /// The base comes from the cache OR the disk — a materialized page
+    /// whose base was evicted must still count its on-disk fill.
+    fn routing_cursor<'a>(
+        &'a self,
+        segment: SegmentId,
+    ) -> LocalBoxFuture<'a, Result<RoutingCursor, StoreError>>;
 }
 
 /// Where a routed record will land: the page whose chain receives it,
@@ -227,7 +237,12 @@ impl RedoPlan for HeapInsertRedo {
                     ))
                 }
             };
-            let page_no = match pages.high_page(*segment) {
+            // The ATOMIC cursor (see `PageSet::routing_cursor`): open
+            // page, base, pending fill lengths — one read, so a flush's
+            // publish cannot fold the prefix into the base between the
+            // cursor's halves.
+            let (high, open_base, pending) = pages.routing_cursor(*segment).await?;
+            let page_no = match high {
                 None => 0,
                 Some(high) => {
                     let open_key = PageKey {
@@ -243,7 +258,7 @@ impl RedoPlan for HeapInsertRedo {
                     // every cell): a damaged `free_offset` would otherwise
                     // route every later insert to a fresh page — a quiet
                     // mis-route — where it must refuse.
-                    let open = pages.get(open_key).await?.unwrap_or_else(PageData::zero);
+                    let open = open_base.unwrap_or_else(PageData::zero);
                     let fresh = !is_initialized(image_of(&open));
                     let (slot_count, free_offset) = if fresh {
                         // A never-written page's fill state is the same
@@ -264,11 +279,11 @@ impl RedoPlan for HeapInsertRedo {
                     // has not seen — the cursor folds them in).
                     let mut fill =
                         SegmentFill::from_page_header(high, slot_count, free_offset);
-                    for len in pages.pending_cell_lens(open_key) {
+                    for len in &pending {
                         // Every pending entry was routed here when it fit;
                         // a spill in the fold means the base and the chain
                         // disagree, which no correct store produces.
-                        if fill.route(len).is_err() {
+                        if fill.route(*len).is_err() {
                             return Err(StoreError::Unsupported(
                                 "sequential fill: the pending chain disagrees with the base header",
                             ));
@@ -420,20 +435,9 @@ mod tests {
         }
     }
 
-    impl PageSet for MemPages {
-        fn scope(&self) -> ScopeId {
-            self.scope
-        }
-
+    impl MemPages {
         fn high_page(&self, segment: SegmentId) -> Option<PageNo> {
             self.high.lock().unwrap().get(&segment).copied()
-        }
-
-        fn get<'a>(
-            &'a self,
-            key: PageKey,
-        ) -> LocalBoxFuture<'a, Result<Option<PageData>, StoreError>> {
-            Box::pin(async move { Ok(self.pages.lock().unwrap().get(&key).cloned()) })
         }
 
         fn pending_cell_lens(&self, page: PageKey) -> Vec<usize> {
@@ -443,6 +447,37 @@ mod tests {
                 .get(&page)
                 .map(|c| c.iter().map(|e| e.fill_len).collect())
                 .unwrap_or_default()
+        }
+    }
+
+    impl PageSet for MemPages {
+        fn scope(&self) -> ScopeId {
+            self.scope
+        }
+
+        /// ONE lock hold — the same atomicity the store's cursor read has.
+        fn routing_cursor<'a>(
+            &'a self,
+            segment: SegmentId,
+        ) -> LocalBoxFuture<'a, Result<(Option<PageNo>, Option<PageData>, Vec<usize>), StoreError>>
+        {
+            Box::pin(async move {
+                let high = self.high_page(segment);
+                match high {
+                    None => Ok((None, None, Vec::new())),
+                    Some(high) => {
+                        let key = PageKey {
+                            segment,
+                            page_no: high,
+                        };
+                        Ok((
+                            Some(high),
+                            self.pages.lock().unwrap().get(&key).cloned(),
+                            self.pending_cell_lens(key),
+                        ))
+                    }
+                }
+            })
         }
     }
 

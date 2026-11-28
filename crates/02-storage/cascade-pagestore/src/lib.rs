@@ -108,6 +108,11 @@ pub struct Config {
     /// Ingest flushes the scope when this many pages are dirty. It bounds
     /// the store's memory for unflushed pages, and must fit one batch.
     pub max_dirty_pages: usize,
+    /// Ingest flushes the scope when this many records sit in its redo
+    /// chains (§6.2: chain memory is bounded — a single hot page's chain
+    /// can grow while the chained-PAGE count stays low). The flush drains
+    /// them; the background materializer is the design's own drainer.
+    pub max_chain_records: usize,
     /// The doublewrite header region's size in 4 KiB blocks. Eight blocks
     /// describe 1363 pages; the batch is one snapshot, so this is also the
     /// largest flush.
@@ -130,6 +135,7 @@ impl Default for Config {
         Config {
             cache_pages: 4096,
             max_dirty_pages: 1024,
+            max_chain_records: 8192,
             dw_header_blocks: 8,
             read_chunk_bytes: 1024 * 1024,
             report_retention: false,
@@ -143,6 +149,8 @@ pub enum ConfigError {
     DoublewriteHeaderOutOfRange,
     /// A dirty bound of zero would flush before every record.
     DirtyBoundBelowOne,
+    /// A chain-record bound of zero would flush before every record.
+    ChainRecordsBelowOne,
     DirtyPagesExceedDoublewrite,
     ReadChunkTooSmall,
 }
@@ -155,6 +163,9 @@ impl ConfigError {
             }
             ConfigError::DirtyBoundBelowOne => {
                 "page store config: max_dirty_pages must be at least 1"
+            }
+            ConfigError::ChainRecordsBelowOne => {
+                "page store config: max_chain_records must be at least 1"
             }
             ConfigError::DirtyPagesExceedDoublewrite => {
                 "page store config: max_dirty_pages exceeds the doublewrite capacity"
@@ -186,6 +197,9 @@ impl Config {
         }
         if self.max_dirty_pages == 0 {
             return Err(ConfigError::DirtyBoundBelowOne);
+        }
+        if self.max_chain_records == 0 {
+            return Err(ConfigError::ChainRecordsBelowOne);
         }
         if self.max_dirty_pages > self.dw_capacity() {
             return Err(ConfigError::DirtyPagesExceedDoublewrite);
@@ -376,9 +390,10 @@ struct BatchEntry {
     key: PageKey,
     image: Vec<u8>,
     page_lsn: Lsn,
-    /// The END LSN of the LAST chain record the composed image carries:
-    /// the publish trims each page's live chain to entries beyond it.
-    chain_through: Lsn,
+    /// The END LSN of the LAST chain record the composed image carries —
+    /// the page is materialized THROUGH it: the publish trims each page's
+    /// live chain to entries starting at or after it.
+    materialized_through: Lsn,
 }
 
 /// A flush's snapshot: everything is captured under one lock hold. The
@@ -604,6 +619,14 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             .clone()
     }
 
+    /// The scope's page set, as offered to the plan's route.
+    fn pages(&self, scope: ScopeId) -> Pages<'_, D, P> {
+        Pages {
+            store: self,
+            scope,
+        }
+    }
+
     // -- ingest -------------------------------------------------------------
 
     /// Ingests the scope's durable log at least through `up_to`, without
@@ -698,6 +721,10 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 // `up_to` is not this request's — everything below `up_to`
                 // is applied, and the scope stops exactly there.
                 if start >= up_to {
+                    // The request's end — and the LAST chance for the
+                    // chain bound: the records just chained count too.
+                    eprintln!("DEBUG enforce at exit1 start={start:?}");
+                    self.enforce_chain_bound(ctx, scope).await?;
                     return Ok(());
                 }
                 let decoded = match decode(&chunk.bytes[at..]) {
@@ -714,17 +741,8 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 // Backpressure, at a record boundary — so the flush takes
                 // a snapshot of a consistent state. A pending chain is the
                 // dirty state (§6.2): the materializer drains it.
-                if Self::scope(&self.st(), scope)?.chains.len()
-                    >= self.config.max_dirty_pages
-                {
-                    self.flush(ctx, scope).await?;
-                }
-                let pages = Pages {
-                    store: self,
-                    ctx,
-                    scope,
-                };
-                let routed = self.plan.route(&pages, &decoded.record, start).await?;
+                self.enforce_chain_bound(ctx, scope).await?;
+                let routed = self.plan.route(&self.pages(scope), &decoded.record, start).await?;
                 {
                     let mut st = self.st();
                     let s = Self::scope_mut(&mut st, scope)?;
@@ -757,9 +775,36 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 at += decoded.total;
             }
             if Self::scope(&self.st(), scope)?.ingested >= up_to {
+                // The chunk's end — same last-chance bound check.
+                eprintln!("DEBUG enforce at exit2 ingested={:?}", Self::scope(&self.st(), scope)?.ingested);
+                self.enforce_chain_bound(ctx, scope).await?;
                 return Ok(());
             }
         }
+    }
+
+    /// §6.2's chain-memory bound: ingest backpressure when the pending
+    /// chains cross it. TWO bounds, because either alone can miss: a hot
+    /// PAGE-set trips the page count, and a single hot PAGE's chain —
+    /// whose record count grows while the chained-page count stays at
+    /// one — trips the record count. Checked per record AND at the
+    /// ingest loop's exits: the last records of a run count too.
+    async fn enforce_chain_bound(
+        &self,
+        ctx: &OpCtx<'_>,
+        scope: ScopeId,
+    ) -> Result<(), StoreError> {
+        let (pages_pending, records_pending) = {
+            let st = self.st();
+            let s = Self::scope(&st, scope)?;
+            (s.chains.len(), s.chain_records)
+        };
+        if pages_pending >= self.config.max_dirty_pages
+            || records_pending >= self.config.max_chain_records
+        {
+            self.flush(ctx, scope).await?;
+        }
+        Ok(())
     }
 
     /// The scope's page, in memory if it is cached, otherwise from disk.
@@ -840,33 +885,63 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
     ) -> Result<PageImage, StoreError> {
         Self::scope(&self.st(), scope)?;
         self.ingest_to(ctx, scope, at_lsn).await?;
-        let data = self.page_data(ctx, scope, key).await?;
-        let st = self.st();
-        let s = Self::scope(&st, scope)?;
         // §6.4: the base image (cache or disk; a page no record has EVER
-        // touched has none — its base is zeros, §4.5 promise 4), then the
+        // touched has none — its base is zeros, §4.5 promise 4) plus the
         // page's pending chain records that start at or above the image's
         // page LSN and end at or below `at_lsn` — applied to a COPY, never
         // cached: materialization is the background task's job, so a read
         // never changes disk state.
-        let mut composed = data.unwrap_or_else(PageData::zero);
-        if composed.page_lsn > at_lsn {
-            // The base image is newer than the moment asked for — the
-            // chains cannot reach backwards (§6.5's versions are where
-            // that answer comes from, later). `TooOld`, never a silently
-            // newer answer (§4.5 promise 5).
-            return Err(StoreError::TooOld { oldest: s.ingested });
-        }
-        let mut page_lsn = composed.page_lsn;
-        if let Some(chain) = s.chains.get(&key) {
-            for e in chain {
+        //
+        // The base and its chain are read under ONE lock hold, and the
+        // pair is retried until CONSISTENT: a flush's publish folds the
+        // chain prefix into the base atomically (the base advances and the
+        // chain trims in the same lock hold) — a read that took the old
+        // base before the publish and the trimmed chain after it would
+        // compose old-base + suffix and silently MISS the records the
+        // install folded in. The consistency predicate: every chain record
+        // lies entirely at or after the base's stamp (base.page_lsn ≤ the
+        // first chain start — contiguity makes them equal).
+        let (composed, page_lsn) = loop {
+            // Warm the cache first (a disk load takes the home gate and
+            // may race a publish; the retry below re-reads both halves).
+            let _ = self.page_data(ctx, scope, key).await?;
+            let (base, chain) = {
+                let st = self.st();
+                let s = Self::scope(&st, scope)?;
+                (
+                    s.pages.get(&key).map(|e| PageData {
+                        image: e.image.clone(),
+                        page_lsn: e.page_lsn,
+                    }),
+                    s.chains.get(&key).cloned().unwrap_or_default(),
+                )
+            };
+            let consistent = chain
+                .first()
+                .map_or(true, |e| e.start >= base.as_ref().map_or(Lsn(0), |b| b.page_lsn));
+            if !consistent {
+                continue; // a publish raced the split read: retry
+            }
+            let mut composed = base.unwrap_or_else(PageData::zero);
+            if composed.page_lsn > at_lsn {
+                // The base image is newer than the moment asked for — the
+                // chains cannot reach backwards (§6.5's versions are where
+                // that answer comes from, later). `TooOld`, never a
+                // silently newer answer (§4.5 promise 5). Consistent, so
+                // the answer is final.
+                let oldest = Self::scope(&self.st(), scope)?.ingested;
+                return Err(StoreError::TooOld { oldest });
+            }
+            let mut page_lsn = composed.page_lsn;
+            for e in &chain {
                 if e.start >= composed.page_lsn && e.end <= at_lsn {
                     self.plan
                         .apply_to_image(&mut composed, &e.rec, e.start, scope, key)?;
                     page_lsn = e.end;
                 }
             }
-        }
+            break (composed, page_lsn);
+        };
         let mut buf = AlignedBuf::zeroed(PAGE_SIZE);
         buf.as_mut_slice().copy_from_slice(&composed.image);
         Ok(PageImage {
@@ -1005,15 +1080,15 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 self.plan
                     .apply_to_image(&mut page, &e.rec, e.start, scope, key)?;
             }
-            let last_start = recs
+            let materialized_through = recs
                 .last()
-                .map(|e| e.start)
+                .map(|e| e.end)
                 .expect("a non-empty chain has a first record");
             batch.push(BatchEntry {
                 key,
                 image: page.image,
                 page_lsn: page.page_lsn,
-                chain_through: last_start,
+                materialized_through,
             });
         }
         // The copied prefix materializes exactly the chain entries it
@@ -1091,7 +1166,10 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 // I/O (their LSNs are past the prefix's last start). What
                 // remains pending bounds the manifest honestly.
                 if let Some(chain) = s.chains.get_mut(&e.key) {
-                    chain.retain(|c| c.start > e.chain_through);
+                    // Keep only entries the composed image does not carry:
+                    // records appended during the batch's I/O (their LSNs
+                    // at or past the prefix's materialized end).
+                    chain.retain(|c| c.start >= e.materialized_through);
                 }
                 // An emptied chain stops being dirty state: drop the husk.
                 if s.chains.get(&e.key).is_some_and(|c| c.is_empty()) {
@@ -1687,7 +1765,6 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
 /// only inside [`PageStore::ingest`], under the scope's ingest gate.
 struct Pages<'a, D: BlockDevice, P: RedoPlan> {
     store: &'a PageStore<D, P>,
-    ctx: &'a OpCtx<'a>,
     scope: ScopeId,
 }
 
@@ -1696,25 +1773,76 @@ impl<D: BlockDevice, P: RedoPlan> PageSet for Pages<'_, D, P> {
         self.scope
     }
 
-    fn high_page(&self, segment: SegmentId) -> Option<PageNo> {
-        let st = self.store.st();
-        st.scopes
-            .get(&self.scope)
-            .and_then(|s| s.high.get(&segment))
-            .copied()
-    }
-
-    fn get<'b>(&'b self, key: PageKey) -> LocalBoxFuture<'b, Result<Option<PageData>, StoreError>> {
-        Box::pin(self.store.page_data(self.ctx, self.scope, key))
-    }
-
-    fn pending_cell_lens(&self, page: PageKey) -> Vec<usize> {
-        let st = self.store.st();
-        st.scopes
-            .get(&self.scope)
-            .and_then(|s| s.chains.get(&page))
-            .map(|chain| chain.iter().map(|e| e.fill_len).collect())
-            .unwrap_or_default()
+    fn routing_cursor<'a>(
+        &'a self,
+        segment: SegmentId,
+    ) -> LocalBoxFuture<'a, Result<crate::redo::RoutingCursor, StoreError>> {
+        Box::pin(async move {
+        // The base and its pending chain in ONE lock hold, retried until
+        // CONSISTENT (every chain record at or after the base's stamp): a
+        // flush's publish folds the chain prefix into the base atomically,
+        // and a read that straddled it would double-count or under-count
+        // the fold — both mis-routes. The base comes from the cache or,
+        // on a miss, from disk: a MATERIALIZED page evicted from the
+        // cache still counts its on-disk fill (a None here would read the
+        // page as fresh and pile records onto a half-full image — the
+        // materializer would then disagree with the cursor, loudly).
+        loop {
+            let (key, base, pending, may_be_on_disk) = {
+                let st = self.store.st();
+                let Some(s) = st.scopes.get(&self.scope) else {
+                    return Ok((None, None, Vec::new()));
+                };
+                let Some(high) = s.high.get(&segment).copied() else {
+                    return Ok((None, None, Vec::new()));
+                };
+                let key = PageKey {
+                    segment,
+                    page_no: high,
+                };
+                let base = s.pages.get(&key).map(|e| PageData {
+                    image: e.image.clone(),
+                    page_lsn: e.page_lsn,
+                });
+                let pending = s
+                    .chains
+                    .get(&key)
+                    .map(|chain| chain.iter().map(|e| e.fill_len).collect())
+                    .unwrap_or_default();
+                let may_be_on_disk = s.slots.get(&segment).copied().unwrap_or(0) > key.page_no;
+                (key, base, pending, may_be_on_disk)
+            };
+            match base {
+                Some(b) => return Ok((Some(key.page_no), Some(b), pending)),
+                None if !may_be_on_disk => {
+                    // Never written: the zero page, and the pending fold
+                    // carries everything — consistent by construction.
+                    return Ok((Some(key.page_no), None, pending));
+                }
+                // Materialized but evicted: load it (home-gated; the load
+                // caches it), then re-read base + chain in one hold. A
+                // load that comes back None is a FINAL answer — the disk
+                // genuinely holds no record for this page (a torn record
+                // block after a crash reads as unwritten slots) — zeros
+                // plus the pending fold is the page's true state.
+                None => {
+                    let span = cascade_telemetry::Span::noop();
+                    let ctx = OpCtx::new(
+                        TenantContext::for_database(DatabaseId(0)),
+                        &span,
+                    );
+                    if self
+                        .store
+                        .load_from_disk(&ctx, self.scope, key)
+                        .await?
+                        .is_none()
+                    {
+                        return Ok((Some(key.page_no), None, pending));
+                    }
+                }
+            }
+        }
+        })
     }
 }
 
@@ -1809,7 +1937,6 @@ mod tests {
 
     /// Encoded lengths of the two records every group below is made of.
     const INS: u64 = 36 + 4 + (26 + 3000) + 4;
-    const COMMIT: u64 = 36 + 8 + 4;
 
     fn page(page_no: u32) -> PageKey {
         PageKey {
@@ -2237,21 +2364,25 @@ mod tests {
         // reads, and this is about what ingest alone leaves behind.
         with_ctx(|ctx| block_on(r.store.catch_up(ctx, SCOPE, Lsn(at)))).expect("ingests");
 
-        // Two 3026-byte cells fill a page. The third insert opens page 1 and
-        // makes two dirty pages, so the commit after it finds the bound
-        // reached and flushes. The fourth insert joins page 1; the fifth
-        // opens page 2, and again the commit after it flushes. The last
-        // flush therefore covers the fifth insert, and nothing is dirty.
+        // Two 3026-byte cells fill a page. The third insert opens page 1
+        // and makes TWO chained pages, so the bound fires at the next
+        // record's pre-check and pages 0+1 materialize. The fourth joins
+        // page 1; the fifth opens page 2 — two chained pages again — and
+        // the commit after it flushes. Everything materializes through
+        // the log's end; nothing stays dirty; nothing clean is cached.
+        // materialized = the log's end AT THE FLUSH: the page-neutral
+        // commit ingested after the flush's pre-check does not advance it
+        // (the next flush will — nothing pends in any chain).
         let stats = r.store.stats(SCOPE).unwrap();
         assert_eq!(stats.materialized, Lsn(ends[3] + INS));
         assert_eq!(stats.dirty_pages, 0);
         assert_eq!(stats.cached_pages, 0, "nothing clean is cached");
 
-        for (page_no, xids) in [(0u32, [1u64, 2]), (1, [3, 4])] {
+        let expect_cells = |page_no: u32, xids: &[u64]| {
             let img = get(&r.store, SCOPE, page(page_no), Lsn(at)).expect("read back from disk");
             let view = PageView::parse(img.buf.as_slice().try_into().expect("page-sized"))
                 .expect("a valid heap page");
-            assert_eq!(view.slot_count(), 2);
+            assert_eq!(view.slot_count(), xids.len(), "page {page_no}");
             for (slot, xid) in xids.iter().enumerate() {
                 assert_eq!(
                     view.cell(slot).unwrap().xmin,
@@ -2259,11 +2390,10 @@ mod tests {
                     "page {page_no}, slot {slot}"
                 );
             }
-        }
-        let last = get(&r.store, SCOPE, page(2), Lsn(at)).expect("read back from disk");
-        let view = PageView::parse(last.buf.as_slice().try_into().expect("page-sized")).unwrap();
-        assert_eq!(view.slot_count(), 1);
-        assert_eq!(COMMIT, 48, "test arithmetic: the lengths above are the format's");
+        };
+        expect_cells(0, &[1, 2]);
+        expect_cells(1, &[3, 4]);
+        expect_cells(2, &[5]);
     }
 
     /// A log already truncated below what the page store needs cannot be

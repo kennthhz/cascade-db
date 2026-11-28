@@ -131,6 +131,12 @@ struct ScopeState {
     /// promise 2's `expected`).
     appended: Lsn,
     staged: VecDeque<PendingGroup>,
+    /// Groups taken by a flush whose frame is in I/O (planned but not
+    /// published): the re-send identity check (§4.3 promise 3) reads
+    /// them — a retry landing on an in-flight region must still be
+    /// verifiable as identical, or it would be refused as Conflict.
+    /// Cleared at publish; discarded with everything else at fail_frame.
+    in_flight: Vec<PendingGroup>,
     deficit: usize,
     waiters: crate::pending::WaiterList<Lsn>,
     holders: HashMap<RetentionHolder, Lsn>,
@@ -154,6 +160,7 @@ impl Default for ScopeState {
             durable: Lsn(0),
             appended: Lsn(0),
             staged: VecDeque::new(),
+            in_flight: Vec::new(),
             deficit: 0,
             waiters: crate::pending::WaiterList::new(),
             holders: HashMap::new(),
@@ -538,7 +545,8 @@ impl<D: BlockDevice + 'static> LogStore<D> {
     /// item 4: at most one frame written but not yet synced per stream) —
     /// a concurrent caller yields immediately; its `flush_until` loop
     /// retries after the leader publishes.
-    async fn flush_some(&self) -> Result<(), StoreError> {        if self
+    async fn flush_some(&self) -> Result<(), StoreError> {
+        if self
             .flush_leader
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -593,11 +601,18 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 }
             }
             let plan = plan_flush(&mut views, QUANTUM, FRAME_CAP);
-            // Unsent groups go back; deficits persist for the next flush.
+            // The planned groups leave `staged` for the frame's I/O, but
+            // they stay visible as IN FLIGHT: the re-send identity check
+            // reads them until the publish (or the failure) clears them.
             for (i, id) in indexes.iter().enumerate() {
                 let s = inner.scopes.get_mut(id).expect("came from scopes");
                 s.staged = std::mem::take(&mut views[i].groups);
                 s.deficit = views[i].deficit;
+            }
+            for (scope, groups) in &plan {
+                if let Some(s) = inner.scopes.get_mut(scope) {
+                    s.in_flight.extend(groups.iter().cloned());
+                }
             }
             if plan.is_empty() && controls.is_empty() {
                 if let Some(oldest) = indexes.first() {
@@ -695,18 +710,31 @@ impl<D: BlockDevice + 'static> LogStore<D> {
         )
         .len();
         let (seg_seq, offset, frame_seq, roll) = {
-            let mut inner = self.inner.lock().expect("store lock");
+            let inner = self.inner.lock().expect("store lock");
             let seg_size = inner.config.segment_size;
-            let s = inner.streams.get_mut(&STREAM).expect("stream");
-            if s.write_offset + frame_len as u64 > seg_size {
-                let to = s.pos.next_segment_seq;
-                let consume = s.retired.first().copied();
+            let s = inner.streams.get(&STREAM).expect("stream");
+            let (cur, write_offset, next_frame_seq, next_segment_seq) = (
+                s.cur_segment,
+                s.write_offset,
+                s.next_frame_seq,
+                s.pos.next_segment_seq,
+            );
+            let retired: Vec<u64> = s.retired.clone();
+            if write_offset + frame_len as u64 > seg_size {
+                // §5.6: a retired segment is reusable only when no read of
+                // it is still in flight (the per-segment reader count) — a
+                // rename under a reader would yank the file out from under
+                // its open handle. The oldest UNREAD retired segment goes.
+                let consume = retired
+                    .iter()
+                    .find(|seq| inner.readers.get(seq).copied().unwrap_or(0) == 0)
+                    .copied();
                 match consume {
-                    Some(from) => (to, 0u64, s.next_frame_seq, Roll::Reuse { from, to }),
-                    None => (to, 0u64, s.next_frame_seq, Roll::Fresh),
+                    Some(from) => (next_segment_seq, 0u64, next_frame_seq, Roll::Reuse { from, to: next_segment_seq }),
+                    None => (next_segment_seq, 0u64, next_frame_seq, Roll::Fresh),
                 }
             } else {
-                (s.cur_segment, s.write_offset, s.next_frame_seq, Roll::Stay)
+                (cur, write_offset, next_frame_seq, Roll::Stay)
             }
         };
         // 2b. The reuse rename (§5.6) — I/O, no lock held. A rename whose
@@ -828,6 +856,9 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 if scope.durable < p.durable_to {
                     scope.durable = p.durable_to;
                 }
+                // The frame is durable: its groups are neither staged nor
+                // in flight — the recent-log cache carries them now.
+                scope.in_flight.clear();
                 scope.cache.extend_from_slice(&ext.bytes);
                 // Spans are appended once, at append time, with their
                 // commit ts (§4.4) — a flush-time push would duplicate the
@@ -870,6 +901,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 if let Some(s) = inner.scopes.get_mut(id) {
                     s.failed = true;
                     s.staged.clear();
+                    s.in_flight.clear();
                     s.deficit = 0;
                 }
             }
@@ -1188,8 +1220,13 @@ fn staged_and_finish(
     // one.
     let staged_lo = (start.0.max(s.durable.0)) as usize;
     if staged_lo < overlap_end {
+        // The accepted-but-unflushed bytes: a flush in flight has moved
+        // its groups out of `staged` without advancing `durable`, so the
+        // comparison reads BOTH queues — in-flight (earlier, at
+        // [durable, flush_end)) and staged (later) — each group's own
+        // position from the group itself, never counted from `durable`.
         let mut staged_bytes = Vec::with_capacity(overlap_end - staged_lo);
-        for g in &s.staged {
+        for g in s.in_flight.iter().chain(s.staged.iter()) {
             let g_end = g.end_lsn.0;
             let g_start = g_end - g.bytes.len() as u64;
             if (staged_lo as u64) < g_end && g_start < (overlap_end as u64) {
@@ -1723,8 +1760,12 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
                             Ok(c) => c,
                             // A re-send that does not line up with the log
                             // cannot be proven identical: conflict, not a
-                            // boundary complaint.
-                            Err(StoreError::NotRecordBoundary { .. }) => {
+                            // boundary complaint — and not `Truncated`
+                            // either (the runs may be pruned below the
+                            // re-send's start): §4.3 promise 3 admits Ok
+                            // or Conflict for a re-send, nothing else.
+                            Err(StoreError::NotRecordBoundary { .. })
+                            | Err(StoreError::Truncated { .. }) => {
                                 return Err(StoreError::Conflict { at: start });
                             }
                             Err(e) => return Err(e),
@@ -2136,5 +2177,71 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
             self.write_manifest().await?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drr::PendingGroup;
+
+    /// The in-flight re-send law (§4.3 promise 3): a retry that lands on
+    /// a region a flush has taken into I/O — groups moved out of `staged`
+    /// into `in_flight`, `durable` not yet advanced — is verifiable as
+    /// identical, not refused as Conflict. (The concurrency window this
+    /// exercises cannot be hit from an external test: the fake device
+    /// completes a flush inline.)
+    #[test]
+    fn a_resend_over_an_in_flight_flush_is_compared_against_it() {
+        let mut s = ScopeState {
+            durable: Lsn(100),
+            appended: Lsn(200),
+            in_flight: vec![PendingGroup {
+                bytes: vec![0xAA; 100],
+                end_lsn: Lsn(200),
+            }],
+            ..ScopeState::default()
+        };
+
+        // Identical re-send over the in-flight region: accepted.
+        let ok = staged_and_finish(&mut s, Lsn(100), &[0xAA; 100], meta_none(), 100);
+        assert!(ok.is_ok(), "identical re-send over in-flight: {ok:?}");
+        assert_eq!(s.appended, Lsn(200), "pure re-send: nothing re-staged");
+
+        // Differing re-send over the same region: Conflict.
+        let mut forged = vec![0xAA; 50];
+        forged.extend_from_slice(&[0xBB; 50]);
+        assert!(matches!(
+            staged_and_finish(&mut s, Lsn(100), &forged, meta_none(), 200),
+            Err(StoreError::Conflict { at: Lsn(100) })
+        ));
+
+        // In-flight + staged, split across the two queues: the comparison
+        // reads both. [100, 250) with in-flight [100, 200) and staged
+        // [200, 250): identical is accepted, a forged staged byte is not.
+        s.in_flight = vec![PendingGroup {
+            bytes: vec![0xAA; 100],
+            end_lsn: Lsn(200),
+        }];
+        s.staged = std::collections::VecDeque::from([PendingGroup {
+            bytes: vec![0xCC; 50],
+            end_lsn: Lsn(250),
+        }]);
+        let _ = &s;
+        let mut whole = vec![0xAA; 100];
+        whole.extend_from_slice(&[0xCC; 50]);
+        assert!(staged_and_finish(&mut s, Lsn(100), &whole, meta_none(), 250).is_ok());
+        whole[120] ^= 0xFF;
+        assert!(matches!(
+            staged_and_finish(&mut s, Lsn(100), &whole, meta_none(), 250),
+            Err(StoreError::Conflict { .. })
+        ));
+    }
+
+    fn meta_none() -> cascade_storage_api::AppendMeta {
+        cascade_storage_api::AppendMeta {
+            max_commit_ts: None,
+            writer_durable: Lsn(0),
+        }
     }
 }

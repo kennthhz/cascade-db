@@ -266,7 +266,7 @@ pub(crate) async fn read_dw_batch(
         entries.push(BatchEntry {
             // Recovery's batches pre-date chains; nothing to trim —
             // the manifest's own LSN is the truth here.
-            chain_through: Lsn(0),
+            materialized_through: Lsn(0),
             key: PageKey {
                 segment: e.segment,
                 page_no: e.page_no,
