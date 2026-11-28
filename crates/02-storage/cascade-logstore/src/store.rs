@@ -48,6 +48,29 @@ const FRAME_CAP: usize = 1024 * 1024;
 const STREAM: u32 = 0;
 const MANIFEST_NAME: &str = "MANIFEST";
 
+/// The recent-log cache's default cap (§5.3: "the last few megabytes").
+/// The cache is a pure optimization — the re-send identity check (§4.3
+/// promise 3) verifies evicted regions against the device through the
+/// extent index, so the cap bounds memory, never the law.
+pub const DEFAULT_CACHE_CAP: usize = 16 * 1024 * 1024;
+
+/// Store tuning (§5.3/§5.2 starting values, §11 item 5). `LogStore::open`
+/// applies the defaults; `open_with` overrides them (tests tune the
+/// segment size and the cache cap down).
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    /// The per-scope recent-log cache's byte cap (§5.3). Oldest bytes
+    /// trim first once the cap is crossed; the re-send identity check
+    /// falls back to device reads for what it trimmed.
+    pub cache_cap: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { cache_cap: DEFAULT_CACHE_CAP }
+    }
+}
+
 /// Control-op kinds (the control extent payload, §5.2): 21 bytes each —
 /// kind, scope, epoch, key id. Control extents are what make fencing and
 /// scope lifecycle durable (§4.3 promise 1: `open_writer` returns only
@@ -189,6 +212,7 @@ struct Inner {
     incarnation: u64,
     next_scope_id: u64,
     clean_shutdown: bool,
+    config: Config,
     streams: HashMap<u32, StreamState>,
     scopes: HashMap<ScopeId, ScopeState>,
     staged_controls: Vec<ControlOp>,
@@ -208,10 +232,13 @@ pub struct LogStore<D: BlockDevice + 'static> {
 }
 
 impl<D: BlockDevice + 'static> LogStore<D> {
-    /// Opens the store: read the manifest (a fresh one on a new device),
-    /// bump the incarnation, run the §5.7 recovery scan, write the
-    /// manifest back — all before any frame is written.
+    /// Opens the store with the defaults (§5.2/§5.3 starting values).
     pub async fn open(dev: Arc<D>) -> Result<Arc<Self>, StoreError> {
+        Self::open_with(dev, Config::default()).await
+    }
+
+    /// Opens the store with explicit tuning.
+    pub async fn open_with(dev: Arc<D>, config: Config) -> Result<Arc<Self>, StoreError> {
         let local = dev.local();
         let span = cascade_telemetry::Span::noop();
         let ctx = OpCtx::new(cascade_storage_api::TenantContext::for_database(cascade_types::DatabaseId(0)), &span);
@@ -280,6 +307,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             incarnation: m.incarnation,
             next_scope_id: m.next_scope_id,
             clean_shutdown: false,
+            config,
             streams: HashMap::new(),
             scopes: HashMap::new(),
             staged_controls: Vec::new(),
@@ -594,6 +622,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             if s.ns_synced_segment != Some(seg_seq) {
                 s.ns_synced_segment = Some(seg_seq);
             }
+            let cap = inner.config.cache_cap;
             for (p, ext) in planned.iter().zip(extents.iter()) {
                 if ext.kind != ExtentKind::Records {
                     continue;
@@ -615,6 +644,15 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 });
                 // Keep cache_from consistent with the cache's reach.
                 scope.cache_from = Lsn(scope.durable.0 - scope.cache.len() as u64);
+                // §5.3: bound the cache. Oldest bytes trim first; the
+                // re-send identity check (§4.3 promise 3) verifies what
+                // was trimmed against the device through the extent
+                // index, so the cap bounds memory — never the law.
+                if scope.cache.len() > cap {
+                    let excess = scope.cache.len() - cap;
+                    scope.cache.drain(..excess);
+                    scope.cache_from = Lsn(scope.cache_from.0 + excess as u64);
+                }
             }
             for s in inner.scopes.values_mut() {
                 let waiters = std::mem::take(&mut s.waiters);
@@ -910,6 +948,61 @@ async fn scan_stream<H: BlockHandle + ?Sized>(
 
 fn ioe(e: IoError) -> StoreError {
     StoreError::Io(e.0)
+}
+
+/// The overlap path's tail, run under the lock after the cached-durable
+/// region matched (or never existed): compare the staged region, then
+/// finish — pure re-send, or stage the identical suffix.
+fn staged_and_finish(
+    s: &mut ScopeState,
+    start: Lsn,
+    bytes: &[u8],
+    meta: cascade_storage_api::AppendMeta,
+    overlap_end: usize,
+) -> Result<(), StoreError> {
+    // Staged region: [max(start, durable), overlap_end). Each group's
+    // position comes from the group itself: a flush in flight has already
+    // taken the earliest staged groups out of the queue without having
+    // advanced the durable LSN, so the remaining ones do not start at
+    // `durable`, and counting from there would compare a re-send against
+    // the wrong bytes — refusing an identical one, or passing a differing
+    // one.
+    let staged_lo = (start.0.max(s.durable.0)) as usize;
+    if staged_lo < overlap_end {
+        let mut staged_bytes = Vec::with_capacity(overlap_end - staged_lo);
+        for g in &s.staged {
+            let g_end = g.end_lsn.0;
+            let g_start = g_end - g.bytes.len() as u64;
+            if (staged_lo as u64) < g_end && g_start < (overlap_end as u64) {
+                let lo = (staged_lo as u64).max(g_start);
+                let hi = (overlap_end as u64).min(g_end);
+                let off = (lo - g_start) as usize;
+                let take = (hi - lo) as usize;
+                staged_bytes.extend_from_slice(&g.bytes[off..off + take]);
+            }
+        }
+        let given = &bytes[..overlap_end - start.0 as usize];
+        if staged_bytes.as_slice() != &given[staged_lo - start.0 as usize..] {
+            return Err(StoreError::Conflict { at: start });
+        }
+    }
+    if start.0 as usize + bytes.len() <= s.appended.0 as usize {
+        return Ok(()); // pure re-send: no further effect
+    }
+    // Identical overlap with an extension: stage the suffix.
+    let suffix_at = s.appended.0 as usize - start.0 as usize;
+    let suffix = &bytes[suffix_at..];
+    s.staged.push_back(PendingGroup {
+        bytes: suffix.to_vec(),
+        end_lsn: Lsn(start.0 + bytes.len() as u64),
+    });
+    s.appended = Lsn(start.0 + bytes.len() as u64);
+    s.spans.push(AppendSpan {
+        start: Lsn(start.0 + suffix_at as u64),
+        len: suffix.len(),
+        max_commit_ts: meta.max_commit_ts,
+    });
+    Ok(())
 }
 
 fn floor_of(s: &ScopeState) -> Lsn {
@@ -1230,7 +1323,7 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
 
     fn append<'a>(
         &'a self,
-        _ctx: &'a OpCtx<'_>,
+        ctx: &'a OpCtx<'_>,
         scope: ScopeId,
         epoch: Epoch,
         start: Lsn,
@@ -1238,98 +1331,157 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
         meta: cascade_storage_api::AppendMeta,
     ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let mut inner = self.inner.lock().expect("store lock");
-            let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
-            if s.dropped {
-                return Err(StoreError::Fenced { current: s.epoch });
+            enum Step {
+                /// Everything decided under the lock; the value is the
+                /// append's answer.
+                Done(Result<(), StoreError>),
+                /// A durable region the cache no longer covers: verify it
+                /// against the device (the extent index locates it, §5.5),
+                /// then restart the decision.
+                Verify {
+                    from: Lsn,
+                    expected: Vec<u8>,
+                    view: ReadView,
+                },
             }
-            if s.failed {
-                return Err(StoreError::Failed { scope });
-            }
-            if epoch < s.epoch {
-                return Err(StoreError::Fenced { current: s.epoch });
-            }
-            // The epoch check happened before anything else mutable — a
-            // re-send from a fenced epoch fails Fenced, not Conflict.
-            check_framing(bytes, start, epoch)?;
-            let len = bytes.len();
-            if start > s.appended {
-                return Err(StoreError::Gap { expected: s.appended });
-            }
-            if start < s.appended {
-                // Overlap: identical bytes only (§4.3 promise 3), against
-                // the recent tail (§5.3) for durable bytes and the staged
-                // queue for accepted-but-unflushed ones.
-                let overlap_end = (start.0 as usize + len).min(s.appended.0 as usize);
-                let given = &bytes[..overlap_end - start.0 as usize];
-                // Durable region: [max(start, cache_from), min(overlap_end, durable)).
-                let durable_lo = start.0.max(s.cache_from.0) as usize;
-                let durable_hi = overlap_end.min(s.durable.0 as usize);
-                if durable_lo < durable_hi {
-                    let cache_off = durable_lo - s.cache_from.0 as usize;
-                    let cached = &s.cache[cache_off..cache_off + (durable_hi - durable_lo)];
-                    let given_slice = &given[durable_lo - start.0 as usize..durable_hi - start.0 as usize];
-                    if cached != given_slice {
-                        return Err(StoreError::Conflict { at: start });
-                    }
-                }
-                // Staged region: [max(start, durable), overlap_end). Each
-                // group's position comes from the group itself: a flush in
-                // flight has already taken the earliest staged groups out
-                // of the queue without having advanced the durable LSN, so
-                // the remaining ones do not start at `durable`, and
-                // counting from there would compare a re-send against the
-                // wrong bytes — refusing an identical one, or passing a
-                // differing one.
-                let staged_lo = (start.0.max(s.durable.0)) as usize;
-                if staged_lo < overlap_end {
-                    let mut staged_bytes = Vec::with_capacity(overlap_end - staged_lo);
-                    for g in &s.staged {
-                        let g_end = g.end_lsn.0;
-                        let g_start = g_end - g.bytes.len() as u64;
-                        if (staged_lo as u64) < g_end && g_start < (overlap_end as u64) {
-                            let lo = (staged_lo as u64).max(g_start);
-                            let hi = (overlap_end as u64).min(g_end);
-                            let off = (lo - g_start) as usize;
-                            let take = (hi - lo) as usize;
-                            staged_bytes.extend_from_slice(&g.bytes[off..off + take]);
+            // Durable ranges already verified against the device in an
+            // earlier pass of this append. Durable bytes never change on
+            // disk, so a verdict survives the unlock/re-lock that the
+            // verification needs.
+            let mut verified: Vec<(u64, u64)> = Vec::new();
+            loop {
+                let step = {
+                    let mut inner = self.inner.lock().expect("store lock");
+                    let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
+                    if s.dropped {
+                        Step::Done(Err(StoreError::Fenced { current: s.epoch }))
+                    } else if s.failed {
+                        Step::Done(Err(StoreError::Failed { scope }))
+                    } else if epoch < s.epoch {
+                        // The epoch check happens before anything else
+                        // mutable — a re-send from a fenced epoch fails
+                        // Fenced, not Conflict.
+                        Step::Done(Err(StoreError::Fenced { current: s.epoch }))
+                    } else if let Err(e) = check_framing(bytes, start, epoch) {
+                        Step::Done(Err(e))
+                    } else if start > s.appended {
+                        Step::Done(Err(StoreError::Gap { expected: s.appended }))
+                    } else if start < s.appended {
+                        // Overlap: identical bytes only (§4.3 promise 3) —
+                        // against the recent tail (§5.3) for cached durable
+                        // bytes, against the DEVICE for trimmed durable
+                        // bytes (the cache is a pure optimization: the cap
+                        // bounds memory, never the law), and against the
+                        // staged queue for accepted-but-unflushed ones.
+                        let overlap_end = (start.0 as usize + bytes.len()).min(s.appended.0 as usize);
+                        // The durable part of the overlap the cache no
+                        // longer holds: below cache_from, minus what an
+                        // earlier pass already verified.
+                        let evict_hi = overlap_end
+                            .min(s.durable.0 as usize)
+                            .min(s.cache_from.0 as usize);
+                        let mut evict: Vec<(u64, u64)> = Vec::new();
+                        let mut lo = start.0;
+                        while (lo as usize) < evict_hi {
+                            if let Some((_, vhi)) =
+                                verified.iter().find(|(vlo, vhi)| *vlo <= lo && lo < *vhi)
+                            {
+                                lo = *vhi;
+                                continue;
+                            }
+                            let next_verified = verified
+                                .iter()
+                                .filter(|(vlo, _)| *vlo > lo)
+                                .map(|(vlo, _)| *vlo)
+                                .min()
+                                .unwrap_or(evict_hi as u64);
+                            let hi = next_verified.min(evict_hi as u64);
+                            evict.push((lo, hi));
+                            lo = hi;
                         }
+                        if let Some(&(elo, ehi)) = evict.first() {
+                            // Verify OUTSIDE the lock (device I/O must
+                            // never hold the state mutex), then restart the
+                            // decision. One piece per pass; the rest
+                            // re-classify on the next ones, skipping the
+                            // verified prefix.
+                            let view = s.view(Lsn(elo));
+                            let (elo_us, ehi_us) = (elo as usize, ehi as usize);
+                            Step::Verify {
+                                from: Lsn(elo),
+                                expected: bytes[elo_us - start.0 as usize..ehi_us - start.0 as usize]
+                                    .to_vec(),
+                                view,
+                            }
+                        } else {
+                            // Cached durable region:
+                            // [max(start, cache_from), min(overlap_end, durable)).
+                            let durable_lo = start.0.max(s.cache_from.0) as usize;
+                            let durable_hi = overlap_end.min(s.durable.0 as usize);
+                            if durable_lo < durable_hi {
+                                let cache_off = durable_lo - s.cache_from.0 as usize;
+                                let cached =
+                                    &s.cache[cache_off..cache_off + (durable_hi - durable_lo)];
+                                let given = &bytes[..overlap_end - start.0 as usize];
+                                let given_slice = &given
+                                    [durable_lo - start.0 as usize..durable_hi - start.0 as usize];
+                                if cached != given_slice {
+                                    Step::Done(Err(StoreError::Conflict { at: start }))
+                                } else {
+                                    Step::Done(staged_and_finish(
+                                        s, start, bytes, meta, overlap_end,
+                                    ))
+                                }
+                            } else {
+                                Step::Done(staged_and_finish(
+                                    s, start, bytes, meta, overlap_end,
+                                ))
+                            }
+                        }
+                    } else {
+                        // Fresh append: stage as one group (S16 — the
+                        // planner never splits it).
+                        s.staged.push_back(PendingGroup {
+                            bytes: bytes.to_vec(),
+                            end_lsn: Lsn(start.0 + bytes.len() as u64),
+                        });
+                        s.appended = Lsn(start.0 + bytes.len() as u64);
+                        s.spans.push(AppendSpan {
+                            start,
+                            len: bytes.len(),
+                            max_commit_ts: meta.max_commit_ts,
+                        });
+                        Step::Done(Ok(()))
                     }
-                    if staged_bytes.as_slice() != &given[staged_lo - start.0 as usize..] {
-                        return Err(StoreError::Conflict { at: start });
+                };
+                match step {
+                    Step::Done(r) => return r,
+                    Step::Verify { from, expected, view } => {
+                        let chunk = match self.serve(scope, &view, from, expected.len(), ctx).await
+                        {
+                            Ok(c) => c,
+                            // A re-send that does not line up with the log
+                            // cannot be proven identical: conflict, not a
+                            // boundary complaint.
+                            Err(StoreError::NotRecordBoundary { .. }) => {
+                                return Err(StoreError::Conflict { at: start });
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        // serve() ends chunks at whole-record boundaries —
+                        // it may overshoot `max_bytes` (the chunk is "about"
+                        // the request, §5.5), so the compared region is the
+                        // requested PREFIX.
+                        if chunk.start != from
+                            || chunk.bytes.len() < expected.len()
+                            || chunk.bytes.as_slice()[..expected.len()] != *expected.as_slice()
+                        {
+                            return Err(StoreError::Conflict { at: start });
+                        }
+                        verified.push((from.0, from.0 + expected.len() as u64));
                     }
                 }
-                if start.0 as usize + len <= s.appended.0 as usize {
-                    return Ok(()); // pure re-send: no further effect
-                }
-                // Identical overlap with an extension: stage the suffix.
-                let suffix_at = s.appended.0 as usize - start.0 as usize;
-                let suffix = &bytes[suffix_at..];
-                s.staged.push_back(PendingGroup {
-                    bytes: suffix.to_vec(),
-                    end_lsn: Lsn(start.0 + len as u64),
-                });
-                s.appended = Lsn(start.0 + len as u64);
-                s.spans.push(AppendSpan {
-                    start: Lsn(start.0 + suffix_at as u64),
-                    len: suffix.len(),
-                    max_commit_ts: meta.max_commit_ts,
-                });
-                return Ok(());
             }
-            // Fresh append: stage as one group (S16 — the planner never
-            // splits it).
-            s.staged.push_back(PendingGroup {
-                bytes: bytes.to_vec(),
-                end_lsn: Lsn(start.0 + len as u64),
-            });
-            s.appended = Lsn(start.0 + len as u64);
-            s.spans.push(AppendSpan {
-                start,
-                len,
-                max_commit_ts: meta.max_commit_ts,
-            });
-            Ok(())
         })
     }
 
@@ -1369,6 +1521,18 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             .scopes
             .get(&scope)
             .map(|s| s.appended)
+            .ok_or(StoreError::UnknownScope(scope))
+    }
+
+    /// The recent-log cache's oldest covered byte (§5.3 diagnostic):
+    /// durable bytes below this were trimmed; the re-send identity check
+    /// verifies them against the device. Always ≤ the durable LSN.
+    pub fn recent_cache_from(&self, scope: ScopeId) -> Result<Lsn, StoreError> {
+        let inner = self.inner.lock().expect("store lock");
+        inner
+            .scopes
+            .get(&scope)
+            .map(|s| s.cache_from)
             .ok_or(StoreError::UnknownScope(scope))
     }
 }
