@@ -173,6 +173,7 @@ name = "cascade-blockdev"
 version = "0.1.0"
 dependencies = [
  "cascade-storage-api",
+ "cascade-telemetry",
  "cascade-types",
  "futures-lite",
  "glommio",

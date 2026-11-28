@@ -53,6 +53,48 @@ pub struct GlommioBlockDevice {
     root: PathBuf,
 }
 
+thread_local! {
+    /// The per-(root, thread) open-file cache — the per-core handle cache
+    /// (§8.1). `local()` hands out a fresh handle on every call (the
+    /// contract's owned-handle shape), and without shared state every
+    /// handle started with an empty file cache: a page-store read miss, a
+    /// log-store flush, each paid a fresh `dma_open` per file. The cache
+    /// is keyed by the device root and lives on the thread that opened
+    /// the files — the `DmaFile`s are reactor-bound, and the thread_local
+    /// returns them to their own reactor at thread exit. Handles share it
+    /// freely: two handles on one core are the same core (§4.8's rule is
+    /// about *crossing* cores, never about sharing within one).
+    ///
+    /// Pure cache: an evicted entry simply re-opens on next use. The cap
+    /// bounds open file descriptors on long-lived threads.
+    static SHARED_FILES: RefCell<HashMap<PathBuf, HashMap<FileName, Rc<DmaFile>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Runs `f` over the calling thread's open-file cache for `root`
+/// (creating it, and evicting past the cap, as needed). The cache cannot
+/// be handed out of `with` — the work happens inside.
+fn with_shared_files<R>(
+    root: &std::path::Path,
+    f: impl FnOnce(&mut HashMap<FileName, Rc<DmaFile>>) -> R,
+) -> R {
+    SHARED_FILES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let files = map.entry(root.to_path_buf()).or_default();
+        if files.len() > SHARED_FILES_CAP {
+            // Arbitrary eviction (drain the overflow — no LRU
+            // bookkeeping for a cache whose miss is one `dma_open`).
+            let excess = files.len() - SHARED_FILES_CAP;
+            for name in files.keys().take(excess).cloned().collect::<Vec<_>>() {
+                files.remove(&name);
+            }
+        }
+        f(files)
+    })
+}
+
+const SHARED_FILES_CAP: usize = 1024;
+
 impl GlommioBlockDevice {
     /// A device over `root`. The directory is created lazily on first
     /// `open(create = true)`, like `StorageManager::mount` did.
@@ -69,7 +111,6 @@ impl BlockDevice for GlommioBlockDevice {
     fn local(&self) -> Box<dyn BlockHandle> {
         Box::new(GlommioHandle {
             dev: self.clone_shallow(),
-            files: RefCell::new(HashMap::new()),
             ids: RefCell::new(HashMap::new()),
             poisoned: RefCell::new(HashSet::new()),
             next_id: RefCell::new(0),
@@ -90,7 +131,6 @@ impl GlommioBlockDevice {
 /// reactor-bound `DmaFile`s never leave the opening core (§4.8, I2).
 struct GlommioHandle {
     dev: GlommioBlockDevice,
-    files: RefCell<HashMap<FileName, Rc<DmaFile>>>,
     ids: RefCell<HashMap<FileId, FileName>>,
     poisoned: RefCell<HashSet<FileId>>,
     next_id: RefCell<u64>,
@@ -140,8 +180,8 @@ impl GlommioHandle {
             .get(&f)
             .cloned()
             .ok_or_else(|| io("no such file id"))?;
-        if let Some(rc) = self.files.borrow().get(&name) {
-            return Ok((name, Rc::clone(rc)));
+        if let Some(rc) = with_shared_files(&self.dev.root, |m| m.get(&name).cloned()) {
+            return Ok((name, rc));
         }
         let path = self.dev.path_of(&name);
         let file = glommio::io::OpenOptions::new()
@@ -151,7 +191,7 @@ impl GlommioHandle {
             .await
             .map_err(io)?;
         let rc = Rc::new(file);
-        self.files.borrow_mut().insert(name.clone(), Rc::clone(&rc));
+        with_shared_files(&self.dev.root, |m| m.insert(name.clone(), Rc::clone(&rc)));
         Ok((name, rc))
     }
 
@@ -243,7 +283,7 @@ impl BlockHandle for GlommioHandle {
             let id = FileId(*self.next_id.borrow());
             *self.next_id.borrow_mut() += 1;
             self.ids.borrow_mut().insert(id, name.clone());
-            self.files.borrow_mut().insert(name.clone(), Rc::new(file));
+            with_shared_files(&self.dev.root, |m| m.insert(name.clone(), Rc::new(file)));
             Ok(id)
         })
     }
@@ -389,7 +429,7 @@ impl BlockHandle for GlommioHandle {
                 std::io::ErrorKind::NotFound => io("no such file"),
                 _ => io(e),
             })?;
-            self.files.borrow_mut().remove(&name);
+            with_shared_files(&self.dev.root, |m| m.remove(&name));
             self.ids
                 .borrow_mut()
                 .retain(|_, n| *n != name);
@@ -417,10 +457,11 @@ impl BlockHandle for GlommioHandle {
                     }
                 }
             }
-            let cached = self.files.borrow_mut().remove(&from);
-            if let Some(rc) = cached {
-                self.files.borrow_mut().insert(to.clone(), rc);
-            }
+            with_shared_files(&self.dev.root, |m| {
+                if let Some(rc) = m.remove(&from) {
+                    m.insert(to.clone(), rc);
+                }
+            });
             Ok(())
         })
     }
