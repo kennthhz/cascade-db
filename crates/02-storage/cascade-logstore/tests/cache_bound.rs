@@ -55,7 +55,7 @@ fn group_bytes(xid: u64, body: &[u8], at: u64) -> Vec<u8> {
 fn open_small() -> Arc<LogStore<MemBlockDevice>> {
     let store = block_on(LogStore::open_with(
         Arc::new(MemBlockDevice::new()),
-        Config { cache_cap: 64 },
+        Config { cache_cap: 64, segment_size: 1 << 20 },
     ))
     .expect("opens");
     let span = cascade_telemetry::Span::noop();

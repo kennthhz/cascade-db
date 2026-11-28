@@ -65,11 +65,13 @@ pub struct Config {
     /// trim first once the cap is crossed; the re-send identity check
     /// falls back to device reads for what it trimmed.
     pub cache_cap: usize,
+    /// The segment file size (§5.2, default 64 MiB).
+    pub segment_size: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { cache_cap: DEFAULT_CACHE_CAP }
+        Config { cache_cap: DEFAULT_CACHE_CAP, segment_size: SEGMENT_SIZE }
     }
 }
 
@@ -208,6 +210,13 @@ struct StreamState {
     /// The last segment whose directory entry was namespace-synced (§4.8:
     /// a fresh file's fdatasync does not persist its directory entry).
     ns_synced_segment: Option<u64>,
+    /// Segments whose every extent is below the retained floor (or whose
+    /// scope is gone), with a durable manifest no longer referencing
+    /// them, and no read in flight (§5.6) — candidates for reuse at the
+    /// next roll. In-memory bookkeeping: a crash rebuilds it by the same
+    /// detection, and a rename that turns out missing (the rename never
+    /// persisted) is tolerated at roll time with a fresh segment.
+    retired: Vec<u64>,
 }
 
 struct Inner {
@@ -218,6 +227,9 @@ struct Inner {
     streams: HashMap<u32, StreamState>,
     scopes: HashMap<ScopeId, ScopeState>,
     staged_controls: Vec<ControlOp>,
+    /// Per-segment in-flight read counts (§5.6): a segment is never
+    /// reused while a reader holds it.
+    readers: HashMap<u64, u32>,
 }
 
 /// The log store (§5): one instance per process (single server) or per
@@ -318,6 +330,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             streams: HashMap::new(),
             scopes: HashMap::new(),
             staged_controls: Vec::new(),
+            readers: HashMap::new(),
         };
         // Manifest scopes seed the FULL record — the manifest was written
         // from durable state, so its durable/appended/index are the truth
@@ -363,9 +376,27 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 write_offset: seed_pos.scan_offset,
                 next_frame_seq: seed_pos.scan_frame_seq,
                 ns_synced_segment: None,
+                retired: Vec::new(),
             },
         );
-        scan_stream(&*local, &ctx, &mut inner, &seed_pos, clean_end).await?;
+        scan_stream(
+            &*local,
+            &ctx,
+            &mut inner,
+            &seed_pos,
+            clean_end,
+            config.segment_size,
+        )
+        .await?;
+        // §5.6 detection runs at open too: the scan rebuilt the live
+        // runs, so segments below the write head with no live extents are
+        // reusable — and the manifest `open` writes just afterwards is
+        // exactly the durable manifest that no longer references them.
+        {
+            let newly = detect_retired(&inner);
+            let s = inner.streams.get_mut(&STREAM).expect("stream seeded");
+            s.retired = newly;
+        }
 
         inner.incarnation = m.incarnation;
         let store = Arc::new(LogStore {
@@ -539,7 +570,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             epoch: Epoch,
             durable_to: Lsn,
         }
-        let (planned, controls, st) = {
+        let (planned, controls, st, st_incarnation) = {
             let mut inner = self.inner.lock().expect("store lock");
             if inner.staged_controls.is_empty()
                 && inner.scopes.values().all(|s| s.staged.is_empty())
@@ -580,6 +611,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 return Ok(());
             }
             let st = inner.streams.get(&STREAM).expect("stream seeded").clone();
+            let st_incarnation = inner.incarnation;
             let mut planned = Vec::new();
             for (scope, groups) in plan {
                 let s = inner.scopes.get(&scope).expect("planned from scopes");
@@ -594,7 +626,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                     durable_to,
                 });
             }
-            (planned, controls, st)
+            (planned, controls, st, st_incarnation)
         };
 
         // 2. Compose the frame (pure).
@@ -627,37 +659,95 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 bytes: c.encode(),
             });
         }
-        let incarnation = {
-            let inner = self.inner.lock().expect("store lock");
-            inner.incarnation
-        };
-        let header = FrameHeader {
-            stream: STREAM,
-            segment_seq: st.cur_segment,
-            frame_seq: st.next_frame_seq,
-            incarnation,
-            payload_len: 0, // encoder computes
-            extent_count: extents.len() as u32,
-        };
         let mut frame_scope_ids: Vec<ScopeId> = planned.iter().map(|p| p.scope).collect();
         for c in &controls {
             if !frame_scope_ids.contains(&c.scope) {
                 frame_scope_ids.push(c.scope);
             }
         }
-        let frame_bytes = frame::encode_frame(&header, &extents);
 
-        // Roll the segment when this frame would not fit (§5.2).
-        let (seg_seq, offset, frame_seq) = {
+        // Roll the segment when this frame would not fit (§5.2) —
+        // preferring the OLDEST retired segment (§5.6: reuse renames the
+        // oldest free segment to the next sequence number and keeps its
+        // preallocation). Decision under the lock; the rename is I/O and
+        // runs outside it; the publish applies the roll. THE DECISION
+        // COMES FIRST: the header below must carry the segment the frame
+        // will actually land in — a header naming the old segment in the
+        // new segment's file is exactly the stale-frame shape recovery
+        // is built to DISCARD, which would discard acked data. (Found by
+        // the reuse tests: no slice-3 test ever rolled a segment, so the
+        // header/segment mismatch rolled with it.)
+        enum Roll {
+            Stay,
+            Fresh,
+            Reuse { from: u64, to: u64 },
+        }
+        let frame_len = frame::encode_frame(
+            &FrameHeader {
+                stream: STREAM,
+                segment_seq: st.cur_segment,
+                frame_seq: st.next_frame_seq,
+                incarnation: st_incarnation,
+                payload_len: 0, // length probe only
+                extent_count: extents.len() as u32,
+            },
+            &extents,
+        )
+        .len();
+        let (seg_seq, offset, frame_seq, roll) = {
             let mut inner = self.inner.lock().expect("store lock");
+            let seg_size = inner.config.segment_size;
             let s = inner.streams.get_mut(&STREAM).expect("stream");
-            if s.write_offset + frame_bytes.len() as u64 > SEGMENT_SIZE {
-                s.cur_segment = s.pos.next_segment_seq;
-                s.pos.next_segment_seq += 1;
-                s.write_offset = 0;
+            if s.write_offset + frame_len as u64 > seg_size {
+                let to = s.pos.next_segment_seq;
+                let consume = s.retired.first().copied();
+                match consume {
+                    Some(from) => (to, 0u64, s.next_frame_seq, Roll::Reuse { from, to }),
+                    None => (to, 0u64, s.next_frame_seq, Roll::Fresh),
+                }
+            } else {
+                (s.cur_segment, s.write_offset, s.next_frame_seq, Roll::Stay)
             }
-            (s.cur_segment, s.write_offset, s.next_frame_seq)
         };
+        // 2b. The reuse rename (§5.6) — I/O, no lock held. A rename whose
+        // source has vanished (a crash undid it, or the entry is stale
+        // bookkeeping) is tolerated with a fresh segment; any other
+        // failure fails the frame like a write would.
+        let roll = match roll {
+            Roll::Reuse { from, to } => {
+                let local = self.dev.local();
+                let span = cascade_telemetry::Span::noop();
+                let ctx = OpCtx::new(
+                    cascade_storage_api::TenantContext::for_database(cascade_types::DatabaseId(0)),
+                    &span,
+                );
+                match local
+                    .rename(
+                        &ctx,
+                        &FileName(format!("seg-{STREAM}-{from}")),
+                        &FileName(format!("seg-{STREAM}-{to}")),
+                    )
+                    .await
+                {
+                    Ok(()) => Roll::Reuse { from, to },
+                    Err(e) if e.0.kind() == std::io::ErrorKind::NotFound => Roll::Fresh,
+                    Err(e) => return self.fail_frame(frame_scope_ids.clone(), e).await,
+                }
+            }
+            other => other,
+        };
+
+        // 2c. Compose the frame — the header names the segment the frame
+        // will actually land in (the decision above), never the snapshot.
+        let header = FrameHeader {
+            stream: STREAM,
+            segment_seq: seg_seq,
+            frame_seq,
+            incarnation: st_incarnation,
+            payload_len: 0, // encoder computes
+            extent_count: extents.len() as u32,
+        };
+        let frame_bytes = frame::encode_frame(&header, &extents);
 
         // 3. Write + sync — no lock held.
         let local = self.dev.local();
@@ -670,6 +760,30 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 return self.fail_frame(frame_scope_ids.clone(), e).await;
             }
         };
+        // §4.8: a fresh file's (or a renamed file's new name's) fdatasync
+        // does not persist its directory entry — and an acked frame whose
+        // segment name vanishes on a crash is LOST DATA, the worst kind.
+        // The FIRST frame in any segment (created fresh, or landed here
+        // by the §5.6 reuse rename) syncs the namespace before the write,
+        // so the name is durable before anything that acks into it. (The
+        // `ns_synced_segment` field has tracked this since slice 3; the
+        // sync itself — and the acked-frame loss it prevented on real
+        // devices, which the fake's always-durable namespace could never
+        // surface — lands with the reuse work that depends on it.)
+        let nsync_needed = {
+            let inner = self.inner.lock().expect("store lock");
+            inner
+                .streams
+                .get(&STREAM)
+                .expect("stream")
+                .ns_synced_segment
+                != Some(seg_seq)
+        };
+        if nsync_needed {
+            if let Err(e) = local.sync_namespace().await {
+                return self.fail_frame(frame_scope_ids.clone(), e).await;
+            }
+        }
         let mut frame_buf = cascade_types::AlignedBuf::zeroed(frame_bytes.len());
         frame_buf.as_mut_slice().copy_from_slice(&frame_bytes);
         if let Err(e) = local.write_at(&ctx, f, offset, frame_buf).await {
@@ -679,10 +793,27 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             return self.fail_frame(frame_scope_ids.clone(), e).await;
         }
 
-        // 4. Publish under the lock: durable LSNs, tail cache, index runs.
+        // 4. Publish under the lock: durable LSNs, tail cache, index runs,
+        // and the roll decision (the rename already happened outside the
+        // lock; a Reuse that fell back to Fresh simply rolls fresh).
         {
             let mut inner = self.inner.lock().expect("store lock");
             let s = inner.streams.get_mut(&STREAM).expect("stream");
+            match roll {
+                Roll::Stay => {}
+                Roll::Fresh => {
+                    s.cur_segment = s.pos.next_segment_seq;
+                    s.pos.next_segment_seq += 1;
+                    s.write_offset = 0;
+                }
+                Roll::Reuse { from, to } => {
+                    debug_assert_eq!(to, s.pos.next_segment_seq);
+                    s.cur_segment = to;
+                    s.pos.next_segment_seq = to + 1;
+                    s.write_offset = 0;
+                    s.retired.retain(|&r| r != from);
+                }
+            }
             s.next_frame_seq = frame_seq + 1;
             s.write_offset = offset + frame_bytes.len() as u64;
             if s.ns_synced_segment != Some(seg_seq) {
@@ -814,12 +945,37 @@ async fn write_file<H: BlockHandle + ?Sized>(
 /// first failure — torn (nothing valid after) unless a valid successor
 /// appears at a 4 KiB boundary, which is corruption: synced-then-damaged.
 #[allow(clippy::type_complexity)]
+/// §5.6 detection: segments strictly below the write head that carry no
+/// live extent in any scope's index, and are not already retired. The
+/// caller decides durability (a manifest write) and reader counts.
+fn detect_retired(inner: &Inner) -> Vec<u64> {
+    let Some(s) = inner.streams.get(&STREAM) else {
+        return Vec::new();
+    };
+    let mut live: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for scope in inner.scopes.values() {
+        for r in &scope.runs {
+            if r.segment_seq < s.cur_segment {
+                live.insert(r.segment_seq);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for seq in 0..s.cur_segment {
+        if !live.contains(&seq) && !s.retired.contains(&seq) {
+            out.push(seq);
+        }
+    }
+    out
+}
+
 async fn scan_stream<H: BlockHandle + ?Sized>(
     h: &H,
     ctx: &OpCtx<'_>,
     inner: &mut Inner,
     from: &StreamPosition,
     clean_end: Option<(u64, u64)>,
+    segment_size: u64,
 ) -> Result<(), StoreError> {
     // A failure at a position the clean-shutdown record vouches for is
     // damaged-after-clean: corruption, never a truncatable torn flush.
@@ -978,7 +1134,7 @@ async fn scan_stream<H: BlockHandle + ?Sized>(
             }
             expected_seq += 1;
             offset += padded_total as u64;
-            if offset + PAD as u64 > SEGMENT_SIZE {
+            if offset + PAD as u64 > segment_size {
                 // A full segment: roll; frame_seq continues.
                 seq += 1;
                 offset = 0;
@@ -1165,53 +1321,83 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 .find(|r| r.lsn_start <= pos && pos < r.lsn_end)
                 .ok_or(StoreError::NotRecordBoundary { at: pos })?
                 .clone();
-            let fname = FileName(format!("seg-{STREAM}-{}", run.segment_seq));
-            let f = local.open(ctx, &fname, false).await.map_err(ioe)?;
-            let head = local
-                .read_at(ctx, f, run.offset, cascade_types::AlignedBuf::zeroed(PAD))
-                .await
-                .map_err(ioe)?;
-            let header = frame::decode_header_only(&head.as_slice()[..FRAME_HEADER_LEN])
-                .map_err(|_| StoreError::Corruption {
-                    what: CorruptionSite::LogFrame { scope, at: Lsn(run.offset) },
-                })?;
-            let total = FRAME_HEADER_LEN + header.payload_len as usize + 4;
-            let padded_total = total + (PAD - total % PAD) % PAD;
-            let mut whole = cascade_types::AlignedBuf::zeroed(padded_total);
-            whole.as_mut_slice()[..PAD].copy_from_slice(&head.as_slice()[..PAD]);
-            if padded_total > PAD {
-                let rest = local
-                    .read_at(
-                        ctx,
-                        f,
-                        run.offset + PAD as u64,
-                        cascade_types::AlignedBuf::zeroed(padded_total - PAD),
-                    )
+            // §5.6: the read holds a per-segment reader count — a reuse
+            // (rename) never touches a segment a reader is inside.
+            {
+                let mut inner = self.inner.lock().expect("store lock");
+                *inner.readers.entry(run.segment_seq).or_insert(0) += 1;
+            }
+            let read = async {
+                let fname = FileName(format!("seg-{STREAM}-{}", run.segment_seq));
+                let f = local.open(ctx, &fname, false).await.map_err(ioe)?;
+                let head = local
+                    .read_at(ctx, f, run.offset, cascade_types::AlignedBuf::zeroed(PAD))
                     .await
                     .map_err(ioe)?;
-                whole.as_mut_slice()[PAD..].copy_from_slice(rest.as_slice());
-            }
-            let decoded = frame::decode_frame(whole.as_slice())
-                .map_err(|_| StoreError::Corruption {
-                    what: CorruptionSite::LogFrame { scope, at: Lsn(run.offset) },
-                })?;
-            // The extent carrying `pos`.
-            let mut found: Option<(usize, Vec<u8>, Lsn)> = None; // payload offset, bytes, start lsn
-            let mut at = FRAME_HEADER_LEN as u64;
-            for ext in &decoded.extents {
-                let elen = ext.bytes.len() as u64;
-                if ext.kind == ExtentKind::Records
-                    && ext.scope == scope
-                    && ext.start_lsn <= pos
-                    && pos < Lsn(ext.start_lsn.0 + elen)
-                {
-                    found = Some((at as usize, ext.bytes.clone(), ext.start_lsn));
-                    break;
+                let header = frame::decode_header_only(&head.as_slice()[..FRAME_HEADER_LEN])
+                    .map_err(|_| StoreError::Corruption {
+                        what: CorruptionSite::LogFrame { scope, at: Lsn(run.offset) },
+                    })?;
+                let total = FRAME_HEADER_LEN + header.payload_len as usize + 4;
+                let padded_total = total + (PAD - total % PAD) % PAD;
+                let mut whole = cascade_types::AlignedBuf::zeroed(padded_total);
+                whole.as_mut_slice()[..PAD].copy_from_slice(&head.as_slice()[..PAD]);
+                if padded_total > PAD {
+                    let rest = local
+                        .read_at(
+                            ctx,
+                            f,
+                            run.offset + PAD as u64,
+                            cascade_types::AlignedBuf::zeroed(padded_total - PAD),
+                        )
+                        .await
+                        .map_err(ioe)?;
+                    whole.as_mut_slice()[PAD..].copy_from_slice(rest.as_slice());
                 }
-                at += 40 + elen;
+                let decoded = frame::decode_frame(whole.as_slice())
+                    .map_err(|_| StoreError::Corruption {
+                        what: CorruptionSite::LogFrame { scope, at: Lsn(run.offset) },
+                    })?;
+                // The extent carrying `pos`.
+                let mut found: Option<(usize, Vec<u8>, Lsn)> = None; // payload offset, bytes, start lsn
+                let mut at = FRAME_HEADER_LEN as u64;
+                for ext in &decoded.extents {
+                    let elen = ext.bytes.len() as u64;
+                    if ext.kind == ExtentKind::Records
+                        && ext.scope == scope
+                        && ext.start_lsn <= pos
+                        && pos < Lsn(ext.start_lsn.0 + elen)
+                    {
+                        found = Some((at as usize, ext.bytes.clone(), ext.start_lsn));
+                        break;
+                    }
+                    at += frame::EXTENT_HEAD_LEN as u64 + elen;
+                }
+                // §5.6's read law: the extent header must match what the
+                // extent index promised (segment, extent start) — a read
+                // that races a reuse, or any index/disk divergence, fails
+                // `Truncated` instead of serving another scope's log.
+                match found {
+                    Some((off, bytes, ext_start))
+                        if header.segment_seq == run.segment_seq
+                            && ext_start == run.lsn_start =>
+                    {
+                        Ok((off, bytes, ext_start))
+                    }
+                    Some(_) | None => Err(StoreError::Truncated { floor: st.floor }),
+                }
             }
-            let (_, bytes, ext_start) =
-                found.ok_or(StoreError::NotRecordBoundary { at: pos })?;
+            .await;
+            {
+                let mut inner = self.inner.lock().expect("store lock");
+                if let Some(c) = inner.readers.get_mut(&run.segment_seq) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        inner.readers.remove(&run.segment_seq);
+                    }
+                }
+            }
+            let (_, bytes, ext_start) = read?;
             let in_extent = (pos.0 - ext_start.0) as usize;
             // Every position must be a record boundary (§4.4 P3); later
             // extents start at group ends, so their walk is trivial.
@@ -1624,6 +1810,18 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             .map(|s| s.next_frame_seq)
             .unwrap_or(0)
     }
+
+    /// Segments currently retired (§5.6 diagnostic): every extent below
+    /// the retained floor, a durable manifest no longer referencing
+    /// them, reusable at the next roll.
+    pub fn retired_segments(&self) -> Vec<u64> {
+        let inner = self.inner.lock().expect("store lock");
+        inner
+            .streams
+            .get(&STREAM)
+            .map(|s| s.retired.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl<D: BlockDevice + 'static> LogSource for LogStore<D> {
@@ -1670,17 +1868,46 @@ impl<D: BlockDevice + 'static> LogSource for LogStore<D> {
         lsn: Lsn,
     ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let mut inner = self.inner.lock().expect("store lock");
-            let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
-            // The floor never regresses: a holder's value only moves
-            // forward, a new holder registers at or above it (§4.4 P4).
-            // It also never passes the durable LSN: a holder claiming not
-            // to need log it does not have yet is a lie that would make
-            // every read at the durable point fail Truncated — and strand
-            // a subscription parked there, since nothing new would lower
-            // the floor back under it.
-            let clamped = lsn.min(s.durable).max(floor_of(s));
-            s.holders.insert(holder, clamped);
+            let pruned = {
+                let mut inner = self.inner.lock().expect("store lock");
+                let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
+                // The floor never regresses: a holder's value only moves
+                // forward, a new holder registers at or above it (§4.4 P4).
+                // It also never passes the durable LSN: a holder claiming not
+                // to need log it does not have yet is a lie that would make
+                // every read at the durable point fail Truncated — and strand
+                // a subscription parked there, since nothing new would lower
+                // the floor back under it.
+                let clamped = lsn.min(s.durable).max(floor_of(s));
+                s.holders.insert(holder, clamped);
+                // §5.6: the index prunes wholly-retired runs (reads below
+                // the floor are Truncated anyway) — the pruning is what
+                // makes a segment's extent count reach zero. The spans
+                // (the time index) are NOT pruned: `append_before_time`
+                // needs them to answer Truncated, not a silent log end.
+                let new_floor = floor_of(s);
+                let before = s.runs.len();
+                s.runs.retain(|r| r.lsn_end > new_floor);
+                before != s.runs.len()
+            };
+            if !pruned {
+                return Ok(());
+            }
+            // Newly-retired segments need the durability precondition
+            // before reuse may touch them (§5.6): a durable manifest that
+            // no longer references them. The manifest written here also
+            // dir-syncs (§4.8), which is what makes any earlier segment
+            // creations durable.
+            let newly = {
+                let mut inner = self.inner.lock().expect("store lock");
+                let newly = detect_retired(&inner);
+                let s = inner.streams.get_mut(&STREAM).expect("stream");
+                s.retired.extend(newly.iter().copied());
+                newly
+            };
+            if !newly.is_empty() {
+                self.write_manifest().await?;
+            }
             Ok(())
         })
     }
