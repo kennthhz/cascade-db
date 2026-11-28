@@ -278,6 +278,7 @@ dependencies = [
 name = "cascade-logstore"
 version = "0.1.0"
 dependencies = [
+ "cascade-blockdev",
  "cascade-rt-api",
  "cascade-storage-api",
  "cascade-telemetry",
@@ -285,6 +286,7 @@ dependencies = [
  "cascade-wal-format",
  "crc32fast",
  "futures-lite",
+ "glommio",
  "loom",
  "static_assertions",
 ]

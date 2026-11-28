@@ -25,6 +25,8 @@ futures-lite        = { workspace = true }
 loom = []
 
 [dev-dependencies]
-futures-lite = { workspace = true }
+futures-lite      = { workspace = true }
 static_assertions = { workspace = true }
-loom            = "0.7"
+loom              = "0.7"
+cascade-blockdev  = { workspace = true }
+glommio           = { workspace = true }
