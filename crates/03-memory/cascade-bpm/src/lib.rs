@@ -645,9 +645,14 @@ impl Bpm {
 
         // Miss: the read runs with no locks held (siblings and sibling
         // reactors proceed freely), at the durable LSN — the leader's read
-        // point (§4.5, §12.5).
-        let at_lsn = self.durable.durable_lsn(scope);
-        let image = source
+        // point (§4.5, §12.5). `TooOld` here means only that the durable
+        // LSN (and a page store fold over it) moved while the call ran: a
+        // leader's pool never evicts a page whose changes are not durable
+        // (§12.5), so the CURRENT durable LSN is always a legal read point
+        // for it — re-read it and ask once more. The second answer is
+        // final; looping would chase a fold that races every retry.
+        let mut at_lsn = self.durable.durable_lsn(scope);
+        let image = match source
             .get_page(
                 ctx,
                 scope,
@@ -657,7 +662,25 @@ impl Bpm {
                 },
                 at_lsn,
             )
-            .await?;
+            .await
+        {
+            Ok(image) => image,
+            Err(StoreError::TooOld { .. }) => {
+                at_lsn = self.durable.durable_lsn(scope);
+                source
+                    .get_page(
+                        ctx,
+                        scope,
+                        PageKey {
+                            segment: page_id.segment,
+                            page_no: page_id.page_no,
+                        },
+                        at_lsn,
+                    )
+                    .await?
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         // Re-check: another reactor may have loaded the same page while we
         // read. Pages are inserted exactly once per pool.
@@ -737,8 +760,10 @@ impl Bpm {
 
         // Miss: load, then re-check (another loader may have published
         // while we read) before occupying a frame of our own.
-        let at_lsn = self.durable.durable_lsn(scope);
-        let image = source
+        // Same read-point law as `page`: `TooOld` means the durable LSN
+        // moved during the call — re-read it and ask once more.
+        let mut at_lsn = self.durable.durable_lsn(scope);
+        let image = match source
             .get_page(
                 ctx,
                 scope,
@@ -748,7 +773,25 @@ impl Bpm {
                 },
                 at_lsn,
             )
-            .await?;
+            .await
+        {
+            Ok(image) => image,
+            Err(StoreError::TooOld { .. }) => {
+                at_lsn = self.durable.durable_lsn(scope);
+                source
+                    .get_page(
+                        ctx,
+                        scope,
+                        PageKey {
+                            segment: page_id.segment,
+                            page_no: page_id.page_no,
+                        },
+                        at_lsn,
+                    )
+                    .await?
+            }
+            Err(e) => return Err(e.into()),
+        };
         if let Some(hit) = self.exclusive_hit(page_id) {
             return hit;
         }

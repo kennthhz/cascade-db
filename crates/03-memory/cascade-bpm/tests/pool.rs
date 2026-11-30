@@ -908,3 +908,98 @@ fn frames_bind_to_their_node_on_bare_metal() {
     let on_node = counts.get(&numa).copied().unwrap_or(0);
     assert_eq!(on_node, total, "pool frames span nodes: {counts:?}");
 }
+
+// --- the leader's read point vs a concurrent fold (§12.5 + §6.4) ------------
+
+use std::sync::atomic::AtomicU32 as StdAtomicU32;
+
+/// A source whose first `remaining` reads answer `TooOld` (a fold moved
+/// the base past the caller's read point mid-call) and then delegate.
+/// Counts every call — the retry law's observable.
+struct TooOldFirst {
+    inner: Arc<MemPageStore<MemLogStore>>,
+    remaining: StdAtomicU32,
+    calls: StdAtomicU32,
+}
+
+impl PageSource for TooOldFirst {
+    fn get_page<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        page: cascade_storage_api::PageKey,
+        at_lsn: Lsn,
+    ) -> cascade_types::LocalBoxFuture<'a, Result<cascade_storage_api::PageImage, StoreError>>
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.remaining.fetch_sub(1, Ordering::Relaxed) > 0 {
+            return Box::pin(async move {
+                Err(StoreError::TooOld { oldest: at_lsn })
+            });
+        }
+        self.inner.get_page(ctx, scope, page, at_lsn)
+    }
+
+    fn materialized_lsn(&self, scope: ScopeId) -> Result<Lsn, StoreError> {
+        self.inner.materialized_lsn(scope)
+    }
+
+    fn oldest_readable_lsn(&self, scope: ScopeId) -> Result<Lsn, StoreError> {
+        self.inner.oldest_readable_lsn(scope)
+    }
+
+    fn set_read_floor<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        reader: cascade_storage_api::ReaderId,
+        lsn: Lsn,
+    ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
+        self.inner.set_read_floor(ctx, scope, reader, lsn)
+    }
+}
+
+/// A fold that lands between the pool's durable-LSN read and its
+/// `get_page` call turns into a `TooOld`. For a leader that `TooOld`
+/// means only "the read point moved during your call": the pool re-reads
+/// the durable LSN and asks once more — exactly twice, not in a loop.
+#[test]
+fn a_too_old_from_a_concurrent_fold_is_retried_once() {
+    let t = Rig::with_frames(4);
+    let stamp = t.seed(0, &[0x64]);
+    t.durable_to(stamp);
+    let wrapper = TooOldFirst {
+        inner: Arc::clone(&t.pages),
+        remaining: StdAtomicU32::new(1),
+        calls: StdAtomicU32::new(0),
+    };
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+    let page = t.page(0);
+
+    let guard = block_on(t.bpm.page(&wrapper, &ctx, SCOPE, page)).expect("retried");
+    assert_eq!(guard[0], 0x64, "the retried read serves the seeded page");
+    assert_eq!(wrapper.calls.load(Ordering::Relaxed), 2, "exactly one retry");
+    drop(guard);
+}
+
+/// A persistent `TooOld` is the source's honest refusal (it outlives the
+/// retry) and propagates — never swallowed, never a silent zero page.
+#[test]
+fn a_persistent_too_old_propagates() {
+    let t = Rig::with_frames(4);
+    let wrapper = TooOldFirst {
+        inner: Arc::clone(&t.pages),
+        remaining: StdAtomicU32::new(u32::MAX),
+        calls: StdAtomicU32::new(0),
+    };
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+    let page = t.page(3);
+    match block_on(t.bpm.page(&wrapper, &ctx, SCOPE, page)) {
+        Err(BpmError::Storage(StoreError::TooOld { .. })) => {}
+        Err(e) => panic!("expected TooOld to propagate, got {e:?}"),
+        Ok(_) => panic!("a persistent TooOld must not serve a page"),
+    }
+    assert!(wrapper.calls.load(Ordering::Relaxed) >= 2, "the retry ran");
+}
