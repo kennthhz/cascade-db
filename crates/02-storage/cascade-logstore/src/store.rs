@@ -492,6 +492,10 @@ impl<D: BlockDevice + 'static> LogStore<D> {
         let body = manifest::encode(&manifest);
         let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
         bytes.extend_from_slice(&body);
+        // A leftover temp file may be one whose sync failed (S19 poisons
+        // it for good); removing it first gives this write a fresh file,
+        // so one failed manifest sync does not wedge every later one.
+        let _ = local.remove(&ctx, &FileName("MANIFEST.tmp".into())).await;
         write_file(&*local, &ctx, "MANIFEST.tmp", &bytes).await?;
         local
             .rename(&ctx, &FileName("MANIFEST.tmp".into()), &FileName(MANIFEST_NAME.into()))
@@ -1028,7 +1032,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
     /// Flushes until the control op numbered `seq` is in a published
     /// frame. A frame already in flight completes first (flushes are
     /// serial), so state read after this reflects it (§4.3 promise 1).
-    async fn flush_control(&self, seq: u64) -> Result<(), StoreError> {
+    async fn flush_control(&self, scope: ScopeId, seq: u64) -> Result<(), StoreError> {
         loop {
             let seen = {
                 let inner = self.inner.lock().expect("store lock");
@@ -1036,7 +1040,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                     return Ok(());
                 }
                 if inner.stream_failed {
-                    return Err(StoreError::Failed { scope: ScopeId(0) });
+                    return Err(StoreError::Failed { scope });
                 }
                 inner.flush_gen
             };
@@ -1876,7 +1880,7 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
             // already in flight has completed, before the durable LSN is
             // read — an old-epoch frame publishing after this point would
             // otherwise hand the new writer LSNs that are already taken.
-            self.flush_control(seq).await?;
+            self.flush_control(scope, seq).await?;
             self.write_manifest().await?;
             let mut inner = self.inner.lock().expect("store lock");
             let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
@@ -2419,7 +2423,7 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
             };
             // The creation is durable before create returns (a control
             // extent — fencing's durability rides the same law, §5.2).
-            self.flush_control(seq).await?;
+            self.flush_control(scope, seq).await?;
             self.write_manifest().await?;
             Ok(())
         })
@@ -2456,7 +2460,7 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
                     },
                 )
             };
-            self.flush_control(seq).await?;
+            self.flush_control(scope, seq).await?;
             self.write_manifest().await?;
             Ok(())
         })

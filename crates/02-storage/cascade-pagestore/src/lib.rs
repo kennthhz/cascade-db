@@ -1824,8 +1824,11 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                     .filter(|end| *end <= raw)
                     .max()
                     .unwrap_or(s.materialized)
+                    // Never below the materialized LSN, even under a floor
+                    // registered below it (a lagging reader): that much is
+                    // already on disk, and a lower `covered` would move the
+                    // manifest backwards, mid-record.
                     .max(s.materialized)
-                    .min(raw)
             };
             let pending_past_cover = s
                 .chains
@@ -2196,6 +2199,10 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         // Write, sync, rename, sync namespace: the manifest is either the
         // old one or the new one, never a mix (§4.8).
         let tmp = FileName(MANIFEST_TMP_NAME.into());
+        // A leftover temp file may be one whose sync failed (S19 poisons
+        // it for good): start from a fresh file so one failed manifest
+        // sync does not wedge every later one.
+        let _ = handle.remove(ctx, &tmp).await;
         let f = handle.open(ctx, &tmp, true).await.map_err(io_err)?;
         write_bytes(handle, ctx, f, 0, &block).await?;
         handle.sync(ctx, f).await.map_err(io_err)?;
@@ -3895,5 +3902,32 @@ mod tests {
             stats.materialized
         );
         let _ = get(&r.store, SCOPE, page(0), end3).expect("read after the fold");
+    }
+
+    /// A floor registered BELOW what is already materialized (a lagging
+    /// reader) must not move the materialized LSN backwards: `covered`
+    /// never drops under it. The pre-fix snapping clamped `covered` to the
+    /// raw floor, and the empty batch then persisted that lower LSN.
+    #[test]
+    fn a_floor_below_materialized_never_moves_it_back() {
+        let r = rig(Config::default());
+        let end1 = group(&r.log, 0, 1, &[b"row-1"]);
+        let end2 = group(&r.log, end1.0, 2, &[b"row-2"]);
+        with_ctx(|ctx| block_on(r.store.catch_up(ctx, SCOPE, end1))).expect("ingests");
+        flush(&r.store, SCOPE).expect("flushes");
+        assert_eq!(r.store.stats(SCOPE).expect("stats").materialized, end1);
+
+        with_ctx(|ctx| {
+            block_on(r.store.set_read_floor(ctx, SCOPE, ReaderId(1), Lsn(1))).expect("floor");
+        });
+        with_ctx(|ctx| block_on(r.store.catch_up(ctx, SCOPE, end2))).expect("ingests");
+        flush(&r.store, SCOPE).expect("flushes");
+        let stats = r.store.stats(SCOPE).expect("stats");
+        assert!(
+            stats.materialized >= end1,
+            "materialized moved back to {:?} under a floor below it",
+            stats.materialized
+        );
+        let _ = get(&r.store, SCOPE, page(0), end2).expect("reads at the ingested LSN");
     }
 }
