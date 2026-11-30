@@ -148,10 +148,11 @@ either way and the suites pin them.
 | per-page redo chains, applied at read time (§6.2, §6.4) | pages are applied eagerly into a bounded per-scope cache; clean pages are evicted and re-read from disk |
 | a background materializer (§6.3) | `flush`, called by the housekeeper — or by ingest at the dirty bound |
 
-Still to land: the subscription-driven ingest, per-page redo chains with
-bounded memory and ingest lag reporting, background tasks through `Rt`,
-page versions (§6.5), a per-core handle cache (a handle is made per
-device phase today).
+Landed since: per-page redo chains with bounded memory (`max_chain_records`),
+the per-core handle cache, background ingest + the background materializer
+(the section below). Still to land: page versions (§6.5); the §6.2
+chain-memory pause's load-level follow-ups named in the background design's
+Section 18 (per-file home gates, a per-scope state lock, a sharded scheduler).
 
 **What ingest costs.** Per heap-insert record: the open page is copied out
 and validated whole, the target page is copied out, `apply_record`
@@ -170,6 +171,76 @@ catch-up quadratic; it now hands readers a view (`ReadView`) holding only
 the durable LSN, the floor and the index entries that can overlap the range.
 The cache itself is still unbounded in the log store (its own deferred
 slice), so memory, not time, is what grows.
+
+## Background ingest and the background materializer (§6.1–§6.3, §6.6)
+
+Design of record: `AI/background-ingest-materializer-design.md` (D1–D11,
+FR-1–FR-8). Two tasks, started by `PageStore::start(&Arc<Self>, rt,
+BgConfig)` on the calling core, each holding the store `Weak` and never a
+strong handle while parked; the store's `Drop` wakes them because an idle
+task has no timer. Errors never end a task.
+
+- **The scheduler** (§4) owns every scope's `Box<dyn LogSubscription>` in
+  TASK-LOCAL state — the subscription is `!Send` and its `next()` borrows
+  it, so it cannot live in the store's `Send + Sync` state. One STEP per
+  scope at a time (wait for a chunk, take the ingest gate, ingest it);
+  steps are polled only when their own waker fires, from a FIFO ready
+  queue with a dedup bit; one chunk is the quantum (D4); a per-wake
+  budget (`sched_budget_steps`/`sched_budget_time`) yields to the core.
+  An idle scope costs one registered waiter in the log store and no polls
+  (C8) — `bg_stats().step_polls` is what pins that. Reconcile compares
+  `scopes_gen` (bumped by open/attach/detach) and subscribes lazily from
+  the scope's `ingested` (D3), which orders itself after recovery and
+  after a reader's pull. Errors (§4.4): sticky data → `Dead` (the scope's
+  ingest_failed, readers see the same error); `UnknownScope` → `Dead`;
+  `Failed`/`Io` → backoff, 10 ms doubling to 1 s. Sharding exists as an
+  assignment function (`shard_of`); one shard today (D11).
+- **The materializer** (§6) runs one batch per tick through the SAME
+  `flush` the housekeeper and the tests call (§6.5's law), urgent scopes
+  first (§6.2), then soft-full scopes by fullness, then chained scopes by
+  `head_since` (wall time — LSNs cannot be compared across scopes), then
+  advance-only manifest moves at most every `advance_interval` (or sooner
+  past `advance_lag_bytes` of lag). Between ticks it parks with a timer
+  only while a scope could need one (the advance deadline); no timer at
+  all otherwise (C8).
+- **The chain bound pauses** (§7, D1) when `start` ran: ingest stops at a
+  record boundary, marks the scope urgent, and waits on the DRAIN EPOCH
+  (`bump_drain`, after every batch — success or failure — so waiters see
+  a final answer). Hysteresis: pause at a bound, resume at
+  `resume_fraction` of both; admission is the empty-chain check. A reader
+  releases its ingest gate before waiting (never waits holding a gate);
+  a paused step drops its chunk and subscription (D5) and is resubscribed
+  on resume. Without `start` — every existing suite — the bound
+  inline-flushes exactly as before; `bg_stats().pauses` names the mode.
+- **Shared path**: both ingest paths (a reader's pull and the scheduler's
+  push) run `check_chunk` + `ingest_records` under the scope's ingest
+  gate; the overlap rule (a reader pulled past the subscription's chunk)
+  skips below `ingested` and resyncs, never double-applies. A record's
+  chain entry and its `ingested` advance land in ONE state-lock hold, so
+  dropping the rest of a chunk is safe at any record boundary.
+- **R4 folded in**: a batch never folds past the scope's lowest
+  registered read floor — `covered = min(ingested, lowest floor)` is what
+  the doublewrite header records; records above it stay pending. The
+  advance-only path (no chains) may still move the manifest to the raw
+  `ingested`: page-neutral records changed no page, so no version is
+  lost.
+- **Wake discipline** (what the debugging of this slice pinned): the
+  materializer's park exits on ANY wake — a wake means state moved and
+  the pick at the loop's top decides — because its wake reasons (first
+  chain, soft watermark, a page-neutral advance) are wider than any one
+  predicate. The scheduler's park exits on a queued scope; generation
+  bumps wake it without a queue entry and its reconcile re-checks at the
+  loop's top. Check-and-register under the waker's lock everywhere: no
+  lost wakeup.
+- **Stats** (§10): `ScopeStats` gained `lag_bytes`, `chain_records`,
+  `chained_pages`, `paused`, `subscribed`, `last_batch_pages`,
+  `last_batch_lsn`; `PageStore::bg_stats()` returns the store-wide
+  counters. The tests (`tests/background.rs`) run on the manual-clock rig
+  in `tests/common` (`PumpRt`: a virtual clock, `pump` drains the ready
+  queue to quiescence with real per-task wakers, `advance` moves virtual
+  time and re-queues every parked task). The rig OWNS its task slots
+  strongly — a task parked on the rig's `sleep` holds no waker anywhere
+  else, so a `Weak` slot dies and `advance` could never wake it.
 
 ## Decisions worth knowing
 

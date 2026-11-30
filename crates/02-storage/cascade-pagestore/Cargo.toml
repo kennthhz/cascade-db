@@ -13,6 +13,7 @@ description = "The page store (storage-layer-design.md §6): log ingest through 
 # are test-only), and an inherited dependency cannot turn its default
 # features off.
 [dependencies]
+cascade-rt-api      = { workspace = true }
 cascade-storage-api = { path = "../cascade-storage-api", default-features = false }
 cascade-types       = { workspace = true }
 cascade-wal-format  = { workspace = true }

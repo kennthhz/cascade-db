@@ -59,6 +59,7 @@
 //! ingest meets a record it cannot apply — a log already truncated below
 //! what it needs, a malformed record — fails the same way, loudly.
 
+mod bg;
 mod gate;
 mod io;
 mod layout;
@@ -67,12 +68,14 @@ mod redo;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
+use cascade_rt_api::Rt;
 use cascade_storage_api::log_source::LogSource;
 use cascade_storage_api::page_source::PageSource;
 use cascade_storage_api::scope_admin::PageScopes;
-use cascade_storage_api::types::{Lineage, PageImage, PageKey, ReaderId};
+use cascade_storage_api::types::{Lineage, LogChunk, PageImage, PageKey, ReaderId};
 use cascade_storage_api::{
     BlockDevice, BlockHandle, CorruptionSite, FileName, FileId, KeyRef, OpCtx, RetentionHolder,
     StoreError, TenantContext,
@@ -93,6 +96,7 @@ use crate::layout::{
     DW_MAX_HEADER_BLOCKS, MANIFEST_NAME, MANIFEST_TMP_NAME, PAGE_REC_LEN, PAGE_RECS_PER_BLOCK,
 };
 
+pub use bg::{BgConfig, BgStats};
 pub use redo::{HeapInsertRedo, PageData, PageSet, RedoPlan, Route};
 
 // ---------------------------------------------------------------------------
@@ -256,6 +260,22 @@ pub struct ScopeStats {
     pub durable: Option<Lsn>,
     pub cached_pages: usize,
     pub dirty_pages: usize,
+    /// `ingested − materialized`: the page store's lag (§6.2, FR-8) — how
+    /// much durable log is not on disk yet.
+    pub lag_bytes: u64,
+    /// Pending redo-chain records against [`Config::max_chain_records`].
+    pub chain_records: usize,
+    /// Pages with pending chains against [`Config::max_dirty_pages`].
+    pub chained_pages: usize,
+    /// At the chain bound (background mode), or permanently because the
+    /// scope's flush failed.
+    pub paused: bool,
+    /// The background scheduler has a running step for this scope.
+    pub subscribed: bool,
+    /// The last batch's page count (`FlushOutcome::Flushed`), 0 before one.
+    pub last_batch_pages: usize,
+    /// The last batch's materialized LSN, `Lsn(0)` before one.
+    pub last_batch_lsn: Lsn,
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +364,22 @@ struct ScopeState {
     retention_reported: Option<Lsn>,
     ingest_failed: Option<Sticky>,
     flush_failed: Option<Sticky>,
+    /// The background scheduler has a running step for this scope.
+    subscribed: bool,
+    /// At the chain bound (background mode): ingest is paused, the
+    /// materializer must drain (§7). Set by the bound check; cleared by
+    /// the drain epoch's resume scan. A paused scope with a failed flush
+    /// stays paused (§7.4).
+    paused: bool,
+    /// When the current pending chains got their FIRST record — the
+    /// materializer's oldest-first ordering across scopes (§6.2; LSNs
+    /// cannot be compared across scopes, wall time can).
+    head_since: Option<Instant>,
+    /// The last advance-only manifest move (§6.1 item 4's rate limit).
+    last_advance: Option<Instant>,
+    /// The last batch's outcome, for the stats (FR-8).
+    last_batch_pages: usize,
+    last_batch_lsn: Lsn,
 }
 
 impl ScopeState {
@@ -364,13 +400,30 @@ impl ScopeState {
             retention_reported: None,
             ingest_failed: None,
             flush_failed: None,
+            subscribed: false,
+            paused: false,
+            head_since: None,
+            last_advance: None,
+            last_batch_pages: 0,
+            last_batch_lsn: Lsn(0),
         }
+    }
+
+    /// Over the pause bound (`chain_bound` pauses at `>=`, so resume is
+    /// strictly inside): both counters at or below their resume marks.
+    fn below_resume_mark(&self, cfg: &Config, resume_fraction: f32) -> bool {
+        let mark = |bound: usize| (bound as f32 * resume_fraction) as usize;
+        self.chain_records <= mark(cfg.max_chain_records)
+            && self.chains.len() <= mark(cfg.max_dirty_pages)
     }
 }
 
 #[derive(Default)]
 struct StoreState {
     scopes: HashMap<ScopeId, ScopeState>,
+    /// Bumped by `open`, attach and detach (§4.3): the scheduler's cue to
+    /// reconcile its slots against the attached set.
+    scopes_gen: u64,
 }
 
 /// One pending record of a page's redo chain (§6.2): routed at ingest,
@@ -384,6 +437,21 @@ struct ChainRec {
     end: Lsn,
     fill_len: usize,
     rec: WalRecord,
+}
+
+/// How far one ingest call got (§3's shared record path) — both the
+/// pull path and the scheduler's push path end in one of these.
+pub(crate) enum Progress {
+    /// Every record below `stop` (or the whole slice) is ingested.
+    Done {
+        ingested: Lsn,
+    },
+    /// The chain bound stopped ingest at a record boundary; nothing at
+    /// or after `at` was ingested. Only in background mode (D1): inline
+    /// mode flushes at the bound instead.
+    Paused {
+        at: Lsn,
+    },
 }
 
 /// One page of a doublewrite batch.
@@ -405,7 +473,14 @@ struct BatchEntry {
 struct Snapshot {
     /// The scope's materialized LSN as of BEFORE this batch.
     materialized: Lsn,
+    /// The scope's ingested LSN as of the copy's hold — the advance-only
+    /// path's bound (no chains: nothing was withheld).
     ingested: Lsn,
+    /// The LSN this batch COVERS: `ingested` capped at the lowest
+    /// registered read floor (R4). The batch's records all end at or
+    /// below it, it is what the doublewrite header records, and records
+    /// above it stay pending in the live chains.
+    covered: Lsn,
     batch: Vec<BatchEntry>,
 }
 
@@ -535,6 +610,13 @@ pub struct PageStore<D: BlockDevice, P: RedoPlan> {
     instance: u64,
     batch_seq: Mutex<u64>,
     open_report: OpenReport,
+    /// The background tasks' shared state — `Some` once [`PageStore::start`]
+    /// ran (§8). The mode flag of D1/§7.1: the chain bound pauses when
+    /// this is set, inline-flushes when not.
+    bg: OnceLock<Arc<bg::BgShared>>,
+    /// The runtime the tasks were spawned with; also the store's clock
+    /// (`head_since`, the advance rate limit) once started.
+    rt: OnceLock<Arc<dyn Rt>>,
     /// TEST ONLY: runs between snapshot's chain copy and its composition —
     /// the exact window where a concurrent ingest must not be covered by
     /// the batch header's LSN (R1). The production build has no hook.
@@ -579,6 +661,8 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             instance: 0,
             batch_seq: Mutex::new(0),
             open_report: OpenReport::default(),
+            bg: OnceLock::new(),
+            rt: OnceLock::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             post_copy_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -588,6 +672,72 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         let ctx = OpCtx::new(TenantContext::for_database(DatabaseId(0)), &span);
         store.recover(&ctx).await?;
         Ok(Arc::new(store))
+    }
+
+    /// Starts the background scheduler and the background materializer on
+    /// the calling core, through `rt` (§8.1). Called once, after `open`; a
+    /// second call is refused. Every scope recovered by `open` is
+    /// subscribed from its ingested LSN by the scheduler's first
+    /// reconcile — no recovery change (FR-7, §9).
+    ///
+    /// While the tasks run, the chain bound pauses ingest instead of
+    /// flushing inline (§7.1): a store without `start` — unit tests,
+    /// tools — keeps today's inline behavior.
+    pub fn start(self: &Arc<Self>, rt: Arc<dyn Rt>, cfg: BgConfig) -> Result<(), StoreError>
+    where
+        D: 'static,
+        P: 'static,
+    {
+        cfg.validate()
+            .map_err(|e| StoreError::Unsupported(e.message()))?;
+        let shared = Arc::new(bg::BgShared::new(cfg.clone()));
+        if self.bg.set(shared.clone()).is_err() {
+            return Err(StoreError::Unsupported(
+                "the page store background tasks are already started",
+            ));
+        }
+        let task_rt = rt.clone();
+        let _ = self.rt.set(rt);
+        {
+            // Any value different from a fresh scheduler's 0 triggers the
+            // first reconcile, which subscribes every recovered scope.
+            self.st().scopes_gen += 1;
+        }
+        // Both tasks hold the store WEAKLY (§8.2) and never a strong
+        // handle while parked; `Drop` wakes them because an idle task has
+        // no timer that would otherwise notice.
+        task_rt.spawn_local(Box::pin(bg::scheduler_task(
+            Arc::downgrade(self),
+            shared.clone(),
+            task_rt.clone(),
+            cfg.clone(),
+        )));
+        task_rt.spawn_local(Box::pin(bg::materializer_task(
+            Arc::downgrade(self),
+            shared,
+            task_rt.clone(),
+            cfg,
+        )));
+        self.bg.get().unwrap().wake_sched();
+        Ok(())
+    }
+
+    /// Store-wide background counters (§10). All zeros (and nothing
+    /// "running") before `start`.
+    pub fn bg_stats(&self) -> BgStats {
+        self.bg.get().map_or(BgStats::default(), |bg| bg.stats.load())
+    }
+
+    /// The background shared state, once started.
+    pub(crate) fn bg(&self) -> Option<&Arc<bg::BgShared>> {
+        self.bg.get()
+    }
+
+    /// The store's clock: the tasks' runtime once started, wall time
+    /// before it (only `head_since` ordering and the advance rate limit
+    /// read it, and only the background mode acts on them).
+    pub(crate) fn now(&self) -> Instant {
+        self.rt.get().map(|rt| rt.now()).unwrap_or_else(Instant::now)
     }
 
     /// What `open` found and did.
@@ -622,6 +772,13 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             durable: s.durable,
             cached_pages: s.pages.len(),
             dirty_pages: s.dirty_count,
+            lag_bytes: s.ingested.0.saturating_sub(s.materialized.0),
+            chain_records: s.chain_records,
+            chained_pages: s.chains.len(),
+            paused: s.paused,
+            subscribed: s.subscribed,
+            last_batch_pages: s.last_batch_pages,
+            last_batch_lsn: s.last_batch_lsn,
         })
     }
 
@@ -675,6 +832,12 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
     /// A scope whose ingest has failed refuses every call, even one below
     /// the LSN it reached: its pages are still consistent up to there, but
     /// a scope that half-works hides the failure it needs to report.
+    ///
+    /// In background mode (§7.1) a turn that hits the chain bound pauses:
+    /// the ingest gate is RELEASED and the caller waits for the
+    /// materializer's drain epoch (§7.3 — never waiting while holding a
+    /// gate), then continues from `ingested`. Inline mode flushes inside
+    /// the bound check, as always.
     async fn ingest_to(&self, ctx: &OpCtx<'_>, scope: ScopeId, up_to: Lsn) -> Result<(), StoreError> {
         {
             let st = self.st();
@@ -689,45 +852,179 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             }
         }
         let gate = self.ingest_gate(scope);
-        let _ingesting = gate.lock().await;
-        {
-            let st = self.st();
-            let s = Self::scope(&st, scope)?;
-            if let Some(failed) = &s.ingest_failed {
-                return Err(failed.store_error());
+        loop {
+            enum Turn {
+                Done,
+                Paused,
             }
-            if s.ingested >= up_to {
-                return Ok(());
-            }
-        }
-        let outcome = self.ingest(ctx, scope, up_to).await;
-        if let Err(e) = &outcome {
-            if let Some(sticky) = Sticky::data(e) {
-                let mut st = self.st();
-                if let Some(s) = st.scopes.get_mut(&scope) {
-                    s.ingest_failed.get_or_insert(sticky);
+            let turn = {
+                let _ingesting = gate.lock().await;
+                {
+                    let st = self.st();
+                    let s = Self::scope(&st, scope)?;
+                    if let Some(failed) = &s.ingest_failed {
+                        return Err(failed.store_error());
+                    }
+                    if s.ingested >= up_to {
+                        return Ok(());
+                    }
+                }
+                match self.ingest(ctx, scope, up_to).await {
+                    Ok(Progress::Done { .. }) => Turn::Done,
+                    Ok(Progress::Paused { .. }) => Turn::Paused,
+                    Err(e) => {
+                        self.note_ingest_failure(scope, &e);
+                        return Err(e);
+                    }
+                }
+            };
+            match turn {
+                Turn::Done => return Ok(()),
+                // The bound marked the scope urgent already; wait for the
+                // drain, then re-take the gate and continue from `ingested`.
+                Turn::Paused => {
+                    self.wait_drain(scope).await?;
                 }
             }
         }
-        outcome
     }
 
-    async fn ingest(&self, ctx: &OpCtx<'_>, scope: ScopeId, up_to: Lsn) -> Result<(), StoreError> {
+    fn note_ingest_failure(&self, scope: ScopeId, e: &StoreError) {
+        if let Some(sticky) = Sticky::data(e) {
+            let mut st = self.st();
+            if let Some(s) = st.scopes.get_mut(&scope) {
+                s.ingest_failed.get_or_insert(sticky);
+            }
+        }
+    }
+
+    /// The drain wait (§7.3), after the log store's waiter protocol:
+    /// check the exit conditions, register the waker for the NEXT drain
+    /// epoch, park. The check and the registration are ordered by the
+    /// waiter list's lock, which the bump holds while it wakes — no lost
+    /// wakeup. Exits: the scope resumed (below the resume mark), its
+    /// flush failed (a final answer, §7.4), the scope is gone, or the
+    /// store stopped.
+    async fn wait_drain(&self, scope: ScopeId) -> Result<(), StoreError> {
+        let Some(bg) = self.bg() else {
+            return Ok(()); // inline mode never pauses
+        };
+        loop {
+            if bg.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(StoreError::Unsupported("the page store stopped"));
+            }
+            let seen = bg.drain_epoch.load(std::sync::atomic::Ordering::Acquire);
+            enum Now {
+                Drained,
+                Failed(Sticky),
+                Gone,
+                Wait,
+            }
+            let now = {
+                let st = self.st();
+                match st.scopes.get(&scope) {
+                    None => Now::Gone,
+                    Some(s) => match &s.flush_failed {
+                        Some(failed) => Now::Failed(failed.clone()),
+                        None if !s.paused => Now::Drained,
+                        None => Now::Wait,
+                    },
+                }
+            };
+            match now {
+                Now::Drained => return Ok(()),
+                Now::Failed(failed) => return Err(failed.store_error()),
+                Now::Gone => return Err(StoreError::UnknownScope(scope)),
+                Now::Wait => {}
+            }
+            std::future::poll_fn(|cx| {
+                let mut ws = lock(&bg.drain_waiters);
+                if bg.drain_epoch.load(std::sync::atomic::Ordering::Acquire) != seen {
+                    return std::task::Poll::Ready(());
+                }
+                ws.push((seen, cx.waker().clone()));
+                std::task::Poll::Pending
+            })
+            .await;
+        }
+    }
+
+    /// Marks the scope paused at the chain bound and makes it urgent
+    /// materializer work (§7.1). Called from the bound check under the
+    /// scope's ingest gate — the pause itself does no I/O and holds no
+    /// gate past the check.
+    fn pause_scope(&self, scope: ScopeId) {
+        let Some(bg) = self.bg() else { return };
+        if let Some(s) = self.st().scopes.get_mut(&scope) {
+            s.paused = true;
+        }
+        bg.stats.pauses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        bg.mark_urgent(scope);
+    }
+
+    /// The drain epoch bump (§7.3, batch step 10): after every batch —
+    /// success or failure — paused scopes below the resume mark go back
+    /// to the scheduler, and every drain waiter wakes to re-check. The
+    /// resume marks clear BEFORE the wake: a woken waiter of a resumed
+    /// scope sees it in the same wake.
+    pub(crate) fn bump_drain(&self) {
+        let Some(bg) = self.bg() else { return };
+        bg.drain_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let mut resumed = Vec::new();
+        {
+            let st = self.st();
+            for (scope, s) in st.scopes.iter() {
+                if s.paused
+                    && s.flush_failed.is_none()
+                    && s.below_resume_mark(&self.config, bg.cfg.resume_fraction)
+                {
+                    resumed.push(*scope);
+                }
+            }
+        }
+        for scope in &resumed {
+            if let Some(s) = self.st().scopes.get_mut(scope) {
+                s.paused = false;
+            }
+            bg.stats.resumes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let waiters = std::mem::take(&mut *lock(&bg.drain_waiters));
+        for (_, w) in waiters {
+            w.wake();
+        }
+        for scope in resumed {
+            bg.queue(scope);
+        }
+    }
+
+    /// The chunk checks both ingest paths share (§4.4 promises 1–2):
+    /// contiguity at `from`, and nothing served past the durable LSN the
+    /// chunk itself reports.
+    fn check_chunk(&self, scope: ScopeId, from: Lsn, chunk: &LogChunk) -> Result<(), StoreError> {
+        if chunk.start != from || chunk.end.0 != chunk.start.0 + chunk.bytes.len() as u64 {
+            return Err(log_damage(scope, from));
+        }
+        if chunk.end > chunk.durable {
+            return Err(log_damage(scope, chunk.durable));
+        }
+        Ok(())
+    }
+
+    /// The pull path (§3): `get_page` and `catch_up` reach here through
+    /// `ingest_to`, which holds the scope's ingest gate. Pulls chunks from
+    /// the log until the scope has ingested through `up_to`, handing each
+    /// to the shared record path.
+    async fn ingest(
+        &self,
+        ctx: &OpCtx<'_>,
+        scope: ScopeId,
+        up_to: Lsn,
+    ) -> Result<Progress, StoreError> {
         let read_max = self.config.read_chunk_bytes;
         loop {
             let from = Self::scope(&self.st(), scope)?.ingested;
             let chunk = self.log.read_log(ctx, scope, from, read_max).await?;
-            // §4.4 promise 2: chunks are contiguous and gapless. A source
-            // that breaks it has handed over bytes of unknown provenance.
-            if chunk.start != from || chunk.end.0 != chunk.start.0 + chunk.bytes.len() as u64 {
-                return Err(log_damage(scope, from));
-            }
-            if chunk.end > chunk.durable {
-                // §4.4 promise 1: only durable records are ever served.
-                // Applying a byte past the durable LSN would put a record
-                // on a page that a crash may not have kept.
-                return Err(log_damage(scope, chunk.durable));
-            }
+            self.check_chunk(scope, from, &chunk)?;
             Self::scope_mut(&mut self.st(), scope)?.durable = Some(chunk.durable);
             if chunk.bytes.is_empty() {
                 if up_to > chunk.durable {
@@ -740,74 +1037,168 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 // `from` is below the durable LSN, yet nothing is there.
                 return Err(log_damage(scope, from));
             }
-
-            let mut at = 0usize;
-            while at < chunk.bytes.len() {
-                let start = Lsn(from.0 + at as u64);
-                // The chunk can run past `up_to`: the log source serves
-                // whole records up to *its* durable LSN, which may be ahead
-                // of what was asked for. A record that begins at or past
-                // `up_to` is not this request's — everything below `up_to`
-                // is applied, and the scope stops exactly there.
-                if start >= up_to {
-                    // The request's end — and the LAST chance for the
-                    // chain bound: the records just chained count too.
-                    self.enforce_chain_bound(ctx, scope).await?;
-                    return Ok(());
+            match self
+                .ingest_records(ctx, scope, chunk.start, &chunk.bytes, Some(up_to))
+                .await?
+            {
+                Progress::Done { ingested } if ingested >= up_to => {
+                    return Ok(Progress::Done { ingested });
                 }
-                let decoded = match decode(&chunk.bytes[at..]) {
-                    Ok(d) => d,
-                    Err(e) => return Err(decode_error(e, scope, start)),
-                };
-                let end = Lsn(start.0 + decoded.total as u64);
-                if end > up_to {
-                    // `up_to` falls inside this record. Nothing of it is
-                    // applied, and `ingested` stays at its start: the
-                    // scope is left on a record boundary.
-                    return Err(StoreError::NotRecordBoundary { at: up_to });
-                }
-                // Backpressure, at a record boundary — so the flush takes
-                // a snapshot of a consistent state. A pending chain is the
-                // dirty state (§6.2): the materializer drains it.
-                self.enforce_chain_bound(ctx, scope).await?;
-                let routed = self.plan.route(&self.pages(scope), &decoded.record, start).await?;
-                {
-                    let mut st = self.st();
-                    let s = Self::scope_mut(&mut st, scope)?;
-                    s.ingested = end;
-                    if let Some(r) = routed {
-                        let chain = s.chains.entry(r.page).or_default();
-                        let first = chain.is_empty();
-                        chain.push(ChainRec {
-                            start,
-                            end,
-                            fill_len: r.fill_len,
-                            rec: decoded.record,
-                        });
-                        s.chain_records += 1;
-                        if first {
-                            // The page's first pending record: the chain
-                            // is the dirty state now.
-                            s.dirty_count += 1;
-                        }
-                        if r.fill_len > 0 {
-                            // Routing named a page: it may be a fresh one,
-                            // and the next record's cursor starts after it.
-                            s.high
-                                .entry(r.page.segment)
-                                .and_modify(|h| *h = (*h).max(r.page.page_no))
-                                .or_insert(r.page.page_no);
-                        }
-                    }
-                }
-                at += decoded.total;
-            }
-            if Self::scope(&self.st(), scope)?.ingested >= up_to {
-                // The chunk's end — same last-chance bound check.
-                self.enforce_chain_bound(ctx, scope).await?;
-                return Ok(());
+                // The chunk can run past `up_to` and stop short of it: the
+                // log source serves whole records up to *its* durable LSN,
+                // so pull the next chunk.
+                Progress::Done { .. } => {}
+                Progress::Paused { at } => return Ok(Progress::Paused { at }),
             }
         }
+    }
+
+    /// The shared record path (§3): processes `bytes` (which start at the
+    /// record boundary `from`) record by record until the bytes end, until
+    /// `stop` (this request's end), or until the chain bound pauses it —
+    /// background mode only. A record's effects land in ONE state-lock
+    /// hold (its chain entry pushed and `ingested` moved to its end
+    /// together), which is what makes dropping the rest of a chunk safe
+    /// at any record boundary: `ingested` is always on one, and every
+    /// chain entry below it is present.
+    ///
+    /// Overlap (§3): a reader may have pulled past the chunk's start —
+    /// records below the scope's `ingested` are skipped, and the slice
+    /// must then begin exactly on a record boundary or the log is
+    /// damaged. Both paths hold the scope's ingest gate, so there is
+    /// never more than one ingester per scope (FR-3).
+    async fn ingest_records(
+        &self,
+        ctx: &OpCtx<'_>,
+        scope: ScopeId,
+        from: Lsn,
+        bytes: &[u8],
+        stop: Option<Lsn>,
+    ) -> Result<Progress, StoreError> {
+        let mut at = 0usize;
+        let ingested = Self::scope(&self.st(), scope)?.ingested;
+        if ingested >= Lsn(from.0 + bytes.len() as u64) {
+            // The whole chunk is behind the reader's pull: nothing to do.
+            // The push path drops its subscription and resubscribes from
+            // `ingested`, so it stops re-reading log a reader consumed.
+            return Ok(Progress::Done { ingested });
+        }
+        if ingested > from {
+            at = (ingested.0 - from.0) as usize;
+            // A record must start exactly at `ingested`; a decode that
+            // fails there means the offset is not a record boundary, and
+            // both LSNs are record boundaries of the same log — damage.
+            if decode(&bytes[at..]).is_err() {
+                return Err(log_damage(scope, ingested));
+            }
+        }
+        while at < bytes.len() {
+            let start = Lsn(from.0 + at as u64);
+            if let Some(stop) = stop {
+                if start >= stop {
+                    // The request's end — and the LAST chance for the
+                    // chain bound: the records just chained count too.
+                    return self.bound_exit(ctx, scope, start).await;
+                }
+            }
+            let decoded = match decode(&bytes[at..]) {
+                Ok(d) => d,
+                Err(e) => return Err(decode_error(e, scope, start)),
+            };
+            let end = Lsn(start.0 + decoded.total as u64);
+            if let Some(stop) = stop {
+                if end > stop {
+                    // `stop` falls inside this record. Nothing of it is
+                    // applied, and `ingested` stays at its start: the
+                    // scope is left on a record boundary.
+                    return Err(StoreError::NotRecordBoundary { at: stop });
+                }
+            }
+            // Backpressure, at a record boundary — so a flush takes a
+            // snapshot of a consistent state. A pending chain is the
+            // dirty state (§6.2): the materializer drains it.
+            if self.chain_bound(ctx, scope).await? {
+                return Ok(Progress::Paused { at: start });
+            }
+            let routed = self.plan.route(&self.pages(scope), &decoded.record, start).await?;
+            let mut wake_mat = false;
+            let mut page_neutral = false;
+            {
+                let mut st = self.st();
+                let s = Self::scope_mut(&mut st, scope)?;
+                s.ingested = end;
+                if let Some(r) = routed {
+                    let chain = s.chains.entry(r.page).or_default();
+                    let first = chain.is_empty();
+                    chain.push(ChainRec {
+                        start,
+                        end,
+                        fill_len: r.fill_len,
+                        rec: decoded.record,
+                    });
+                    s.chain_records += 1;
+                    if first {
+                        // The page's first pending record: the chain
+                        // is the dirty state now.
+                        s.dirty_count += 1;
+                        // §6.1: the materializer learns of the first
+                        // chain promptly — it was parked with no timer.
+                        wake_mat = self.bg().is_some();
+                        if s.head_since.is_none() {
+                            s.head_since = Some(self.now());
+                        }
+                    }
+                    if r.fill_len > 0 {
+                        // Routing named a page: it may be a fresh one,
+                        // and the next record's cursor starts after it.
+                        s.high
+                            .entry(r.page.segment)
+                            .and_modify(|h| *h = (*h).max(r.page.page_no))
+                            .or_insert(r.page.page_no);
+                    }
+                } else {
+                    page_neutral = true;
+                }
+                // §6.1 item 2, the soft watermark: once the chains sit at
+                // half a bound, materialize before the pause is ever hit.
+                if let Some(bg) = self.bg() {
+                    let soft_records =
+                        (self.config.max_chain_records as f32 * bg.cfg.soft_fraction) as usize;
+                    let soft_pages =
+                        (self.config.max_dirty_pages as f32 * bg.cfg.soft_fraction) as usize;
+                    if s.chain_records >= soft_records || s.chains.len() >= soft_pages {
+                        wake_mat = true;
+                    }
+                }
+            }
+            // §6.1 item 4: a page-neutral record may be all the progress
+            // there is (a closed-timestamp heartbeat on an idle scope) —
+            // the materializer parks with no timer, so the scheduler's
+            // advance tells it to re-check the advance deadline. The rate
+            // limit itself lives in `last_advance`: a wake is not a batch.
+            if page_neutral && self.bg().is_some() {
+                wake_mat = true;
+            }
+            if wake_mat {
+                if let Some(bg) = self.bg() {
+                    bg.wake_mat();
+                }
+            }
+            at += decoded.total;
+        }
+        // The chunk's end — same last-chance bound check.
+        let start = Lsn(from.0 + at as u64);
+        let r = self.bound_exit(ctx, scope, start).await;
+        r
+    }
+
+    /// The last-chance bound check at an ingest exit: inline mode flushes
+    /// (today's behavior); background mode pauses the scope (D1).
+    async fn bound_exit(&self, ctx: &OpCtx<'_>, scope: ScopeId, at: Lsn) -> Result<Progress, StoreError> {
+        if self.chain_bound(ctx, scope).await? {
+            return Ok(Progress::Paused { at });
+        }
+        Ok(Progress::Done { ingested: at })
     }
 
     /// §6.2's chain-memory bound: ingest backpressure when the pending
@@ -816,22 +1207,69 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
     /// whose record count grows while the chained-page count stays at
     /// one — trips the record count. Checked per record AND at the
     /// ingest loop's exits: the last records of a run count too.
-    async fn enforce_chain_bound(
-        &self,
-        ctx: &OpCtx<'_>,
-        scope: ScopeId,
-    ) -> Result<(), StoreError> {
+    ///
+    /// Returns PAUSED when background mode stopped ingest at this record
+    /// boundary (D1: pause, wake the materializer as urgent); the caller
+    /// drops the rest of its chunk. Inline mode flushes here and proceeds
+    /// (the fallback of §7.1 — a store without `start`).
+    /// Admission (§7.2) is the empty-chain check: a record is always
+    /// admitted when the scope has no chains, so a record that alone
+    /// exceeds a bound cannot pause forever.
+    async fn chain_bound(&self, ctx: &OpCtx<'_>, scope: ScopeId) -> Result<bool, StoreError> {
         let (pages_pending, records_pending) = {
             let st = self.st();
             let s = Self::scope(&st, scope)?;
             (s.chains.len(), s.chain_records)
         };
-        if pages_pending >= self.config.max_dirty_pages
-            || records_pending >= self.config.max_chain_records
-        {
-            self.flush(ctx, scope).await?;
+        let over = pages_pending >= self.config.max_dirty_pages
+            || records_pending >= self.config.max_chain_records;
+        if !over {
+            return Ok(false);
         }
-        Ok(())
+        if self.bg().is_some() {
+            if pages_pending == 0 {
+                return Ok(false); // admission: no chains, the record goes in
+            }
+            self.pause_scope(scope);
+            return Ok(true);
+        }
+        self.flush(ctx, scope).await?;
+        Ok(false)
+    }
+
+    /// The push path's record processing (§3, the scheduler's step): the
+    /// same checks and the same shared record path as the pull path,
+    /// under the scope's ingest gate (the step holds it).
+    pub(crate) async fn ingest_pushed(
+        &self,
+        scope: ScopeId,
+        chunk: LogChunk,
+    ) -> Result<Progress, StoreError> {
+        {
+            let st = self.st();
+            let s = Self::scope(&st, scope)?;
+            if let Some(failed) = &s.ingest_failed {
+                return Err(failed.store_error());
+            }
+        }
+        Self::scope_mut(&mut self.st(), scope)?.durable = Some(chunk.durable);
+        self.check_chunk(scope, chunk.start, &chunk)?;
+        if chunk.bytes.is_empty() {
+            let ingested = Self::scope(&self.st(), scope)?.ingested;
+            return Ok(Progress::Done { ingested });
+        }
+        let span = cascade_telemetry::Span::noop();
+        let ctx = OpCtx::new(TenantContext::for_database(DatabaseId(0)), &span);
+        match self
+            .ingest_records(&ctx, scope, chunk.start, &chunk.bytes, None)
+            .await
+        {
+            Ok(progress) => Ok(progress),
+            Err(e) => {
+                self.note_ingest_failure(scope, &e);
+                Err(e)
+            }
+        }
     }
 
     /// The scope's page, in memory if it is cached, otherwise from disk.
@@ -998,7 +1436,15 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         }
         let _flushing = self.flush_gate.lock().await;
 
-        let snapshot = self.snapshot(ctx, scope).await?;
+        let snapshot = match self.snapshot(ctx, scope).await {
+            Ok(snapshot) => snapshot,
+            // The refusal marked the scope failed (a sticky answer);
+            // waiters wake to it instead of hanging (§7.3).
+            Err(e) => {
+                self.bump_drain();
+                return Err(e);
+            }
+        };
         if let Some(failed) = &Self::scope(&self.st(), scope)?.flush_failed {
             // A flush that held the gate before this one failed.
             return Err(failed.store_error());
@@ -1023,6 +1469,11 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 },
             )
             .await?;
+            if let Some(s) = self.st().scopes.get_mut(&scope) {
+                // §6.1 item 4's rate limit: the next advance-only move
+                // waits for the interval (or a lag burst).
+                s.last_advance = Some(self.now());
+            }
             self.report_retention(ctx, scope).await?;
             return Ok(FlushOutcome::Advanced {
                 materialized: snapshot.ingested,
@@ -1043,14 +1494,27 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         }
         let handle = self.dev.local();
         let materialized = match self
-            .write_batch(ctx, &*handle, scope, snapshot.ingested, &snapshot.batch)
+            .write_batch(ctx, &*handle, scope, snapshot.covered, &snapshot.batch)
             .await
         {
-            Ok(m) => m,
+            Ok(m) => {
+                if let Some(s) = self.st().scopes.get_mut(&scope) {
+                    s.last_batch_pages = snapshot.batch.len();
+                    s.last_batch_lsn = m;
+                }
+                // Batch step 10: the drain epoch moves, paused ingest
+                // below the resume mark goes back to the scheduler, and
+                // parked readers re-check (§7.3).
+                self.bump_drain();
+                m
+            }
             Err(e) => {
                 if let Some(sticky) = Sticky::flush(&e) {
                     self.fail_flush(scope, sticky);
                 }
+                // A failed batch also moves the epoch: waiters see the
+                // final answer instead of hanging (§7.3, §8.3).
+                self.bump_drain();
                 return Err(e);
             }
         };
@@ -1066,6 +1530,105 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         if let Some(s) = st.scopes.get_mut(&scope) {
             s.flush_failed.get_or_insert(sticky);
         }
+    }
+
+    /// Which scope the materializer serves next (§6.2): urgent scopes
+    /// oldest request first; then scopes over the soft watermark, by
+    /// fullness; then the remaining chained scopes by `head_since` —
+    /// oldest first, ties by scope id, because LSNs cannot be compared
+    /// across scopes and wall time can; then advance-only scopes that
+    /// are due. `None` means park.
+    pub(crate) fn pick_materialize(&self, bg: &bg::BgShared) -> Option<ScopeId> {
+        // Urgent first — a paused scope never waits behind more than one
+        // batch (the loop re-checks after every one). A stale request
+        // (drained meanwhile, or the scope has since failed or gone) is
+        // dropped and the scan proceeds.
+        if let Some(scope) = bg.pop_urgent() {
+            let serve = {
+                let st = self.st();
+                st.scopes
+                    .get(&scope)
+                    .is_some_and(|s| s.flush_failed.is_none())
+            };
+            if serve {
+                return Some(scope);
+            }
+        }
+        let st = self.st();
+        let now = self.now();
+        let mut soft: Vec<(f32, ScopeId)> = Vec::new();
+        let mut chained: Vec<(Instant, ScopeId)> = Vec::new();
+        let mut advance: Vec<(Instant, ScopeId)> = Vec::new();
+        for (scope, s) in st.scopes.iter() {
+            if s.flush_failed.is_some() {
+                // §8.3: a failed scope is skipped from then on — nothing
+                // can drain its chains, and ingesting more only grows
+                // memory. Reads at or below `ingested` still work (§7.4).
+                continue;
+            }
+            if !s.chains.is_empty() {
+                let fullness = f32::max(
+                    s.chain_records as f32 / self.config.max_chain_records as f32,
+                    s.chains.len() as f32 / self.config.max_dirty_pages as f32,
+                );
+                if fullness >= bg.cfg.soft_fraction {
+                    soft.push((fullness, *scope));
+                } else {
+                    chained.push((s.head_since.unwrap_or(now), *scope));
+                }
+            } else if s.ingested > s.materialized {
+                // §6.1 item 4: page-neutral progress moves the manifest at
+                // most once per interval — unless the lag burst says
+                // retention is falling behind.
+                let lag = s.ingested.0.saturating_sub(s.materialized.0);
+                let due = s.last_advance.is_none()
+                    || lag > bg.cfg.advance_lag_bytes
+                    || now.duration_since(s.last_advance.unwrap()) >= bg.cfg.advance_interval;
+                if due {
+                    advance.push((
+                        s.last_advance
+                            .map_or(now - bg.cfg.advance_interval, |t| t),
+                        *scope,
+                    ));
+                }
+            }
+        }
+        soft.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.cmp(&b.1))
+        });
+        if let Some((_, scope)) = soft.first() {
+            return Some(*scope);
+        }
+        chained.sort_by_key(|(since, scope)| (*since, *scope));
+        if let Some((_, scope)) = chained.first() {
+            return Some(*scope);
+        }
+        advance.sort_by_key(|(since, scope)| (*since, *scope));
+        advance.first().map(|(_, scope)| *scope)
+    }
+
+    /// How long the materializer parks when nothing is to materialize
+    /// (§6.1, C8): a cadence tick while any chain exists, the earliest
+    /// advance deadline while some scope lags, no timer at all otherwise.
+    pub(crate) fn materialize_park(&self, cfg: &BgConfig, now: Instant) -> Option<Duration> {
+        let st = self.st();
+        if st.scopes.values().any(|s| !s.chains.is_empty()) {
+            return Some(cfg.materialize_interval);
+        }
+        st.scopes
+            .values()
+            .filter(|s| s.ingested > s.materialized)
+            .filter_map(|s| {
+                let lag = s.ingested.0.saturating_sub(s.materialized.0);
+                if lag > cfg.advance_lag_bytes {
+                    return Some(now);
+                }
+                s.last_advance.map_or(Some(now), |t| Some(t + cfg.advance_interval))
+            })
+            .min()
+            .map(|earliest| earliest.checked_duration_since(now).unwrap_or_default())
     }
 
     /// The scope's materialization batch (§6.3): pages with pending
@@ -1084,9 +1647,18 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         // carry — an ingest landing after the copy must not be counted,
         // or a crash before the manifest would make recovery complete a
         // batch whose header covers records its images never carried.
-        let (copied, materialized, ingested) = {
+        let (copied, materialized, ingested, covered) = {
             let st = self.st();
             let s = Self::scope(&st, scope)?;
+            // R4 (§4.5 promise 5, review §17.2): a batch never folds past
+            // the scope's lowest registered read floor — `set_read_floor`
+            // promises versions at or above the floor stay readable, and
+            // materializing past it would strand every read between the
+            // floor and the fold behind `TooOld`. Records above `covered`
+            // stay pending: the publish trims each page's live chain to
+            // the copied PREFIX, so they survive for the next batch.
+            let floor = s.read_floors.values().copied().min();
+            let covered = floor.map_or(s.ingested, |f| f.min(s.ingested));
             let mut keys: Vec<PageKey> = s.chains.keys().copied().collect();
             keys.sort_unstable_by_key(|k| {
                 (
@@ -1114,7 +1686,7 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 .into_iter()
                 .filter_map(|k| s.chains.get(&k).map(|c| (k, c.clone())))
                 .collect();
-            (copied, s.materialized, s.ingested)
+            (copied, s.materialized, s.ingested, covered)
         };
         // TEST ONLY (R1): the window this hook occupies is exactly the
         // race the same-fix ingested read closes — ingest running here is
@@ -1155,6 +1727,7 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         Ok(Snapshot {
             materialized,
             ingested,
+            covered,
             batch,
         })
     }
@@ -1551,6 +2124,9 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             lock(&self.ingest_gates).remove(&scope);
             return Err(e);
         }
+        // §4.3: the generation moves after the manifest write succeeds —
+        // the scheduler's next reconcile subscribes the new scope.
+        self.note_scope_set_changed();
         Ok(())
     }
 
@@ -1596,7 +2172,26 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         // sweeps them as orphans if that fails.
         lock(&self.ingest_gates).remove(&scope);
         self.remove_scope_files(&*handle, ctx, scope).await?;
+        self.note_scope_set_changed();
         Ok(())
+    }
+
+    /// The scope set moved (attach or detach, after its manifest write —
+    /// §4.3): bump the generation and wake the scheduler's reconcile. A
+    /// detach also wakes the drain waiters: a paused reader of the gone
+    /// scope wakes to `UnknownScope` instead of waiting on a drain that
+    /// will never come.
+    fn note_scope_set_changed(&self) {
+        {
+            let mut st = self.st();
+            st.scopes_gen += 1;
+        }
+        let Some(bg) = self.bg() else { return };
+        bg.wake_sched();
+        let waiters = std::mem::take(&mut *lock(&bg.drain_waiters));
+        for (_, w) in waiters {
+            w.wake();
+        }
     }
 
     async fn remove_scope_files(
@@ -1993,6 +2588,27 @@ impl std::future::Future for YieldNow {
 // ---------------------------------------------------------------------------
 // The contracts
 // ---------------------------------------------------------------------------
+
+/// Wakes the background tasks so they notice the store is gone (§8.2):
+/// an idle task has no timer (C8), so without this a parked scheduler
+/// would keep its subscriptions — and through them the log store —
+/// alive forever. A task that wakes sees `shutdown` (or fails to
+/// upgrade) and drops its state.
+impl<D: BlockDevice, P: RedoPlan> Drop for PageStore<D, P> {
+    fn drop(&mut self) {
+        if let Some(bg) = self.bg.get() {
+            bg.shutdown.store(true, std::sync::atomic::Ordering::Release);
+            bg.wake_sched();
+            bg.wake_mat();
+            // Parked drain waiters (paused readers) wake to a final
+            // answer instead of waiting on a store that no longer drains.
+            let mut ws = lock(&bg.drain_waiters);
+            for (_, w) in ws.drain(..) {
+                w.wake();
+            }
+        }
+    }
+}
 
 impl<D: BlockDevice, P: RedoPlan> PageSource for PageStore<D, P> {
     fn get_page<'a>(
@@ -2946,5 +3562,55 @@ mod tests {
             matches!(&outcome, Ok(FlushOutcome::Advanced { materialized }) if *materialized == end2),
             "got {outcome:?}"
         );
+    }
+
+    /// R4: a batch never folds past the scope's lowest registered read
+    /// floor. A reader registers a floor between the first and second
+    /// group; a flush runs while records past the floor are pending in
+    /// the chain. The materialized LSN stays at or below the floor (the
+    /// batch covered only the records below it), a read AT the floor
+    /// still answers byte-for-byte what the pre-flush memory answered,
+    /// and moving the floor forward lets the next batch fold the rest.
+    #[test]
+    fn a_batch_never_folds_past_a_read_floor() {
+        let r = rig(Config::default());
+        let end1 = group(&r.log, 0, 1, &[b"row-1"]);
+        let end2 = group(&r.log, end1.0, 2, &[b"row-2"]);
+        let end3 = group(&r.log, end2.0, 3, &[b"row-3"]);
+        with_ctx(|ctx| {
+            block_on(r.store.set_read_floor(ctx, SCOPE, ReaderId(1), end1)).expect("floor");
+        });
+
+        let before = get(&r.store, SCOPE, page(0), end1).expect("pre-flush read");
+        flush(&r.store, SCOPE).expect("flushes");
+
+        let stats = r.store.stats(SCOPE).expect("stats");
+        assert!(
+            stats.materialized <= end1,
+            "materialized {:?} folded past the floor {end1:?}",
+            stats.materialized
+        );
+        // The page's pending records past the floor are still there: a
+        // read at the floor is answered exactly as before the flush, and
+        // a read at the ingested LSN sees the whole replay.
+        let at_floor = get(&r.store, SCOPE, page(0), end1).expect("read at the floor");
+        assert_eq!(at_floor.page_lsn, before.page_lsn, "the floor's version held");
+        assert_eq!(at_floor.buf.as_slice(), before.buf.as_slice(), "byte-equal at the floor");
+        let _ = get(&r.store, SCOPE, page(0), end3).expect("read at the ingested LSN");
+
+        // Moving the floor forward releases the withheld records: the
+        // next batch folds them and the materialized LSN reaches them.
+        with_ctx(|ctx| {
+            block_on(r.store.set_read_floor(ctx, SCOPE, ReaderId(1), end3)).expect("floor");
+        });
+        flush(&r.store, SCOPE).expect("flushes");
+        let stats = r.store.stats(SCOPE).expect("stats");
+        assert!(
+            stats.materialized >= end3,
+            "materialized {:?} never reached {end3:?} after the floor moved",
+            stats.materialized
+        );
+        let after = get(&r.store, SCOPE, page(0), end3).expect("read after the fold");
+        let _ = after;
     }
 }

@@ -320,6 +320,7 @@ dependencies = [
  "cascade-page",
  "cascade-pagestore",
  "cascade-redo",
+ "cascade-rt-api",
  "cascade-storage-api",
  "cascade-telemetry",
  "cascade-types",

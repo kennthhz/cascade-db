@@ -11,9 +11,10 @@
 
 #![allow(dead_code)] // each test binary uses the part of the harness it needs
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cascade_logstore::LogStore;
 use cascade_page::PageMut;
@@ -854,4 +855,225 @@ impl BlockHandle for CutHandle {
     fn sync_namespace(&self) -> LocalBoxFuture<'_, Result<(), IoError>> {
         Box::pin(async move { self.dev.inner.local().sync_namespace().await })
     }
+}
+
+// ---------------------------------------------------------------------------
+// The manual-clock runtime (§14): the background tasks' rig
+// ---------------------------------------------------------------------------
+
+/// One spawned task's slot: the future parks here, and its waker — the
+/// `Wake` impl below — pushes it back into the ready queue. Send + Sync,
+/// because a `block_on` driver on the main thread wakes rig tasks through
+/// the log store's waiter lists while the rig is being pumped.
+struct TaskSlot {
+    inner: Arc<RigInner>,
+    id: usize,
+    /// Set by every wake, consumed by the next poll: a Pending poll that
+    /// was woken mid-flight re-queues; a Pending poll that nobody woken
+    /// parks. (The future is OUT of `fut` whenever it sits in the queue
+    /// or is mid-poll, so `fut` alone cannot tell the two apart.)
+    woken: AtomicBool,
+    fut: Mutex<Option<LocalBoxFuture<'static, ()>>>,
+}
+
+// SAFETY: the same story the production `Rt` tells — the !Send futures
+// never leave the test thread that spawned and pumps them; only the
+// Arc handles (wakers) cross threads, and they touch only the Mutexes.
+unsafe impl Send for TaskSlot {}
+unsafe impl Sync for TaskSlot {}
+
+impl TaskSlot {
+    /// A wake: mark it, and if the future is PARKED, take it into the
+    /// queue. A no-op on the future itself when it is queued or mid-poll
+    /// — its poller sees the `woken` bit.
+    fn requeue(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::SeqCst);
+        let fut = self.fut.lock().unwrap().take();
+        if let Some(fut) = fut {
+            self.inner.queue.lock().unwrap().push_back((Arc::clone(self), fut));
+        }
+    }
+}
+
+impl std::task::Wake for TaskSlot {
+    fn wake(self: Arc<Self>) {
+        self.requeue();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.requeue();
+    }
+}
+
+struct RigInner {
+    /// Virtual time (§14): `advance` moves it; `now` reads it.
+    virtual_now: Mutex<Duration>,
+    queue: Mutex<VecDeque<(Arc<TaskSlot>, LocalBoxFuture<'static, ()>)>>,
+    /// The rig OWNS its tasks: a task parked on the rig's `sleep` holds
+    /// no waker anywhere else, so a `Weak` here would let the slot die
+    /// and `advance` could never re-queue it. (`live` tracks completion.)
+    slots: Mutex<Vec<Arc<TaskSlot>>>,
+    live: AtomicUsize,
+    next_id: AtomicUsize,
+}
+
+/// The background tasks' clock and executor, after the log store's
+/// `flusher.rs` rig: tasks queue; `pump` drains the queue to quiescence
+/// (a waker-driven requeue lands in the same pump); `advance` moves
+/// VIRTUAL time and re-queues every parked task, so `sleep` resolves
+/// exactly when the test says time passed. No threads beyond the caller,
+/// no executor library, no wall clock.
+///
+/// The `unsafe Send/Sync` is the production `Rt`'s story: the HANDLE
+/// crosses threads, the futures never do — they live in this test
+/// thread's queue and are pumped only there.
+#[derive(Clone)]
+pub struct PumpRt {
+    inner: Arc<RigInner>,
+    /// The wall instant virtual time zero stands for (`Rt::now` returns
+    /// `Instant`, and `Instant` cannot be built from a raw value).
+    base: Instant,
+}
+
+// SAFETY: see the type doc — the !Send futures are confined to the one
+// thread that spawned and pumps them; only the Arc handles cross threads.
+unsafe impl Send for PumpRt {}
+unsafe impl Sync for PumpRt {}
+
+impl PumpRt {
+    #[allow(
+        clippy::arc_with_non_send_sync,
+        reason = "the !Send futures are confined to the one thread that spawns and pumps them; the HANDLE is Send+Sync via the unsafe impls below"
+    )]
+    pub fn new() -> Arc<PumpRt> {
+        Arc::new(PumpRt {
+            inner: Arc::new(RigInner {
+                virtual_now: Mutex::new(Duration::ZERO),
+                queue: Mutex::new(VecDeque::new()),
+                slots: Mutex::new(Vec::new()),
+                live: AtomicUsize::new(0),
+                next_id: AtomicUsize::new(0),
+            }),
+            base: Instant::now(),
+        })
+    }
+
+    fn virtual_now(&self) -> Duration {
+        *self.inner.virtual_now.lock().unwrap()
+    }
+
+    /// Drains the ready queue until it stays empty: each round polls
+    /// every queued task once with its own waker, so a wake that lands
+    /// mid-pump is honored in a later round of the same call. A task
+    /// woken WHILE it is being polled is re-queued by its poller, so no
+    /// wake is ever lost.
+    pub fn pump(&self) {
+        loop {
+            let batch: Vec<_> = self.inner.queue.lock().unwrap().drain(..).collect();
+            if batch.is_empty() {
+                break;
+            }
+            for (slot, mut fut) in batch {
+                let waker = std::task::Waker::from(Arc::clone(&slot));
+                let mut cx = std::task::Context::from_waker(&waker);
+                match fut.as_mut().poll(&mut cx) {
+                    std::task::Poll::Pending => {
+                        // A wake during this poll (or while it sat queued)
+                        // set the bit: re-queue. Otherwise it parks.
+                        if slot.woken.swap(false, Ordering::SeqCst) {
+                            self.inner
+                                .queue
+                                .lock()
+                                .unwrap()
+                                .push_back((Arc::clone(&slot), fut));
+                        } else {
+                            *slot.fut.lock().unwrap() = Some(fut);
+                        }
+                    }
+                    std::task::Poll::Ready(()) => {
+                        self.inner.live.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Moves virtual time forward and wakes every parked task: a `sleep`
+    /// past the new now resolves on the next pump.
+    pub fn advance(&self, dur: Duration) {
+        *self.inner.virtual_now.lock().unwrap() += dur;
+        for slot in self.inner.slots.lock().unwrap().iter() {
+            slot.requeue(); // parks again if still waiting
+        }
+    }
+
+    /// Tasks spawned and not yet finished.
+    pub fn live(&self) -> usize {
+        self.inner.live.load(Ordering::Relaxed)
+    }
+}
+
+impl cascade_rt_api::Rt for PumpRt {
+    fn spawn_local(&self, fut: LocalBoxFuture<'static, ()>) {
+        self.inner.live.fetch_add(1, Ordering::Relaxed);
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let slot = Arc::new(TaskSlot {
+            inner: Arc::clone(&self.inner),
+            id,
+            woken: AtomicBool::new(false),
+            fut: Mutex::new(Some(fut)),
+        });
+        self.inner.slots.lock().unwrap().push(Arc::clone(&slot));
+        slot.requeue();
+    }
+
+    fn now(&self) -> Instant {
+        self.base
+            .checked_add(self.virtual_now())
+            .expect("virtual time stays in range")
+    }
+
+    fn sleep(&self, dur: Duration) -> LocalBoxFuture<'static, ()> {
+        let inner = Arc::clone(&self.inner);
+        let deadline = self.virtual_now() + dur;
+        // No registration needed: `advance` re-queues every parked task,
+        // and a task woken for any other reason re-checks its deadline.
+        Box::pin(async move {
+            std::future::poll_fn(|_cx| {
+                if *inner.virtual_now.lock().unwrap() >= deadline {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await
+        })
+    }
+}
+
+/// Appends one mini-transaction straight through the log sink (§14: the
+/// background tests drive the LOG, never the page store's pull path) and
+/// returns the end LSN with the records for a reference replay.
+pub fn append_group<D: BlockDevice + 'static>(
+    log: &Arc<LogStore<D>>,
+    scope: ScopeId,
+    at: u64,
+    xid: u64,
+    rows: &[Row],
+) -> (Lsn, Vec<(WalRecord, u64)>) {
+    let (bytes, records) = group(at, xid, rows);
+    let end = Lsn(at + bytes.len() as u64);
+    with_ctx(|ctx| {
+        block_on(async {
+            let meta = AppendMeta {
+                max_commit_ts: Some(Hlc(at)),
+                writer_durable: Lsn(0),
+            };
+            log.append(ctx, scope, Epoch(1), Lsn(at), &bytes, meta)
+                .await
+                .expect("appends");
+            log.wait_durable(ctx, scope, end).await.expect("durables");
+        })
+    });
+    (end, records)
 }
