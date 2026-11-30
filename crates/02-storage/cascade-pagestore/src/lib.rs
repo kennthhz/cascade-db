@@ -65,6 +65,7 @@ mod layout;
 mod redo;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -539,6 +540,13 @@ pub struct PageStore<D: BlockDevice, P: RedoPlan> {
     /// the batch header's LSN (R1). The production build has no hook.
     #[cfg(any(test, feature = "test-hooks"))]
     post_copy_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// TEST ONLY: runs after a batch's install and BEFORE its chain trim
+    /// and base-cache update — on the pre-fix order that window sits
+    /// outside the home gate with slots advanced and the chain
+    /// untrimmed, and a route run from it mis-counts the fill (R2). The
+    /// production build has no hook.
+    #[cfg(any(test, feature = "test-hooks"))]
+    post_install_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
@@ -573,6 +581,8 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             open_report: OpenReport::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             post_copy_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            post_install_hook: Mutex::new(None),
         };
         let span = cascade_telemetry::Span::noop();
         let ctx = OpCtx::new(TenantContext::for_database(DatabaseId(0)), &span);
@@ -589,6 +599,12 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_post_copy_hook(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
         *lock(&self.post_copy_hook) = hook;
+    }
+
+    /// TEST ONLY (R2): arms the post-install hook. Fires once.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_post_install_hook(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        *lock(&self.post_install_hook) = hook;
     }
 
     /// The configuration the store was opened with.
@@ -736,7 +752,6 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 if start >= up_to {
                     // The request's end — and the LAST chance for the
                     // chain bound: the records just chained count too.
-                    eprintln!("DEBUG enforce at exit1 start={start:?}");
                     self.enforce_chain_bound(ctx, scope).await?;
                     return Ok(());
                 }
@@ -1192,7 +1207,30 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             handle.sync_namespace().await.map_err(io_err)?;
         }
 
-        self.install(ctx, handle, scope, batch, false).await?;
+        // The home gate covers the WHOLE publish — install, then the
+        // chain trim and the base-cache update — in one hold (R2): the
+        // gate's release is what makes the new on-disk state and the new
+        // cached base visible TOGETHER. Between install and trim, slots
+        // already say a page is on disk while its chain still carries the
+        // batch's records: a routing cursor reading that gap paired the
+        // fresh disk image with the untrimmed chain, double-counted the
+        // fold, and mis-routed the record onto the next page.
+        let _home = self.home_gate.lock().await;
+        self.install_locked(ctx, handle, scope, batch, false).await?;
+        // TEST ONLY (R2): after the install, still INSIDE the gate hold —
+        // the trim and the base-cache update have landed, so a route run
+        // from here sees the consistent post-publish state without
+        // touching the gate. On the pre-fix order the same hook position
+        // sat outside the hold and observed the race.
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(hook) = self
+            .post_install_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            hook();
+        }
         {
             let mut st = self.st();
             let s = Self::scope_mut(&mut st, scope)?;
@@ -1237,6 +1275,7 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             // once, not at the next append.
             evict(s, self.config.cache_pages, None);
         }
+        // MUTATION RUN
         // §6.3: materialized_lsn is the lowest LSN that still has an
         // unwritten record in any chain — the minimum of what this batch
         // materialized through, and the ingested LSN when nothing pends.
@@ -1271,6 +1310,7 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
     /// image is skipped — recovery's path, where most of a batch has
     /// usually landed. Any read error counts as "not current": the page is
     /// rewritten, and if that fails the failure is the real one.
+    /// Install with the home gate taken here — recovery's shape.
     async fn install(
         &self,
         ctx: &OpCtx<'_>,
@@ -1280,6 +1320,20 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         repair: bool,
     ) -> Result<usize, StoreError> {
         let _home = self.home_gate.lock().await;
+        self.install_locked(ctx, handle, scope, batch, repair).await
+    }
+
+    /// The install body, for a caller that ALREADY holds the home gate
+    /// (write_batch's publish: the trim and the base-cache update must
+    /// land inside the same gate hold — R2).
+    async fn install_locked(
+        &self,
+        ctx: &OpCtx<'_>,
+        handle: &dyn BlockHandle,
+        scope: ScopeId,
+        batch: &[BatchEntry],
+        repair: bool,
+    ) -> Result<usize, StoreError> {
         let mut files: HashMap<FileName, FileId> = HashMap::new();
         let mut records: RecordWrites = HashMap::new();
         let mut present: HashMap<SegmentId, u32> = HashMap::new();
@@ -1824,7 +1878,7 @@ impl<D: BlockDevice, P: RedoPlan> PageSet for Pages<'_, D, P> {
         // page as fresh and pile records onto a half-full image — the
         // materializer would then disagree with the cursor, loudly).
         loop {
-            let (key, base, pending, may_be_on_disk) = {
+            let (key, base, pending, first_start, may_be_on_disk) = {
                 let st = self.store.st();
                 let Some(s) = st.scopes.get(&self.scope) else {
                     return Ok((None, None, Vec::new()));
@@ -1840,45 +1894,88 @@ impl<D: BlockDevice, P: RedoPlan> PageSet for Pages<'_, D, P> {
                     image: e.image.clone(),
                     page_lsn: e.page_lsn,
                 });
-                let pending = s
+                let (pending, first_start) = s
                     .chains
                     .get(&key)
-                    .map(|chain| chain.iter().map(|e| e.fill_len).collect())
+                    .map(|chain| {
+                        (
+                            chain.iter().map(|e| e.fill_len).collect::<Vec<usize>>(),
+                            chain.first().map(|e| e.start),
+                        )
+                    })
                     .unwrap_or_default();
                 let may_be_on_disk = s.slots.get(&segment).copied().unwrap_or(0) > key.page_no;
-                (key, base, pending, may_be_on_disk)
+                (key, base, pending, first_start, may_be_on_disk)
             };
-            match base {
-                Some(b) => return Ok((Some(key.page_no), Some(b), pending)),
-                None if !may_be_on_disk => {
-                    // Never written: the zero page, and the pending fold
-                    // carries everything — consistent by construction.
-                    return Ok((Some(key.page_no), None, pending));
-                }
-                // Materialized but evicted: load it (home-gated; the load
-                // caches it), then re-read base + chain in one hold. A
-                // load that comes back None is a FINAL answer — the disk
-                // genuinely holds no record for this page (a torn record
-                // block after a crash reads as unwritten slots) — zeros
-                // plus the pending fold is the page's true state.
-                None => {
-                    let span = cascade_telemetry::Span::noop();
-                    let ctx = OpCtx::new(
-                        TenantContext::for_database(DatabaseId(0)),
-                        &span,
-                    );
-                    if self
-                        .store
-                        .load_from_disk(&ctx, self.scope, key)
-                        .await?
-                        .is_none()
-                    {
+            // The consistency law (the same one `get_page` serves under):
+            // every pending record lies at or after the base's stamp. A
+            // publish folds the prefix into the base atomically — a read
+            // that straddled it (base advanced, chain still carrying the
+            // folded entries) would DOUBLE-COUNT their fill and mis-route
+            // onto the next page. Yield and retry: the publish is finite.
+            let consistent = match (&base, first_start) {
+                (Some(b), Some(first)) => b.page_lsn <= first,
+                _ => true,
+            };
+            if consistent {
+                match base {
+                    Some(b) => return Ok((Some(key.page_no), Some(b), pending)),
+                    None if !may_be_on_disk => {
+                        // Never written: the zero page, and the pending
+                        // fold carries everything — consistent by
+                        // construction.
                         return Ok((Some(key.page_no), None, pending));
+                    }
+                    // Materialized but evicted: load it (home-gated; the
+                    // load caches it), then re-read base + chain in one
+                    // hold. A load that comes back None is a FINAL answer
+                    // — the disk genuinely holds no record for this page
+                    // (a torn record block after a crash reads as
+                    // unwritten slots) — zeros plus the pending fold is
+                    // the page's true state.
+                    None => {
+                        let span = cascade_telemetry::Span::noop();
+                        let ctx = OpCtx::new(
+                            TenantContext::for_database(DatabaseId(0)),
+                            &span,
+                        );
+                        if self
+                            .store
+                            .load_from_disk(&ctx, self.scope, key)
+                            .await?
+                            .is_none()
+                        {
+                            return Ok((Some(key.page_no), None, pending));
+                        }
                     }
                 }
             }
+            YieldNow {
+                yielded: false,
+            }
+            .await;
         }
         })
+    }
+}
+
+/// One cooperative yield for a retry loop whose conflicting writer runs
+/// on another task (glommio's waker re-queues the task; `futures-lite`
+/// would be a new dependency for one future).
+struct YieldNow {
+    yielded: bool,
+}
+
+impl std::future::Future for YieldNow {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.yielded {
+            return std::task::Poll::Ready(());
+        }
+        self.yielded = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
     }
 }
 

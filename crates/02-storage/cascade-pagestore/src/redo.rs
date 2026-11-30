@@ -242,6 +242,12 @@ impl RedoPlan for HeapInsertRedo {
             // publish cannot fold the prefix into the base between the
             // cursor's halves.
             let (high, open_base, pending) = pages.routing_cursor(*segment).await?;
+            if start.0 >= 9000 {
+                eprintln!(
+                    "DEBUG route start={start:?} high={high:?} base_lsn={:?} pending={pending:?}",
+                    open_base.as_ref().map(|b| b.page_lsn)
+                );
+            }
             let page_no = match high {
                 None => 0,
                 Some(high) => {

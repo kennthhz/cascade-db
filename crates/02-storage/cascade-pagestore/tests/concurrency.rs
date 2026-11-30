@@ -19,7 +19,7 @@ mod common;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use cascade_storage_api::fake::{test_ctx, MemBlockDevice};
@@ -504,4 +504,50 @@ fn two_scopes_under_threads_stay_separate() {
         let compared = verify_whole(&node, scope, &wl.reference, wl.reference.end);
         assert!(compared > 10, "scope {scope:?}: pages compared {compared}");
     }
+}
+
+/// R2: a record ingested while a flush is mid-publish must route by the
+/// post-publish state, not by the pre-publish one. The hook fires after
+/// the batch's install and before its chain trim/base-cache update — the
+/// exact publish window. On the broken order (install had released the
+/// home gate with `slots` advanced and the chain untrimmed) the hook's
+/// record read the ADVANCED slots + the UNTRIMMED chain, double-counted
+/// the fill, and landed on the NEXT page; on the fixed order (the whole
+/// publish inside the gate hold) it lands where the reference replay
+/// puts it. `cache_pages: 0` keeps every base off the cache, which is
+/// what made the window observable.
+#[test]
+fn a_record_ingested_mid_publish_routes_by_the_new_base() {
+    let dev = Arc::new(MemBlockDevice::new());
+    let node = boot(dev.clone(), squeezed(0, 64));
+    create_scope(&node, SCOPE);
+    let mut wl = Workload::new(0x52D2);
+    for _ in 0..3 {
+        wl.push_random(&node, SCOPE).expect("appends");
+    }
+    catch_up(&node, SCOPE, wl.reference.end).expect("ingests");
+
+    // The flush's batch: page 0 [g1, g2], page 1 [g3] — page (1,1) is
+    // fresh, so its base is absent from the zero-sized cache and its
+    // route reads from disk.
+    let wl = Arc::new(Mutex::new(wl));
+    node.pages.set_post_install_hook(Some(Box::new({
+        let node = node.clone();
+        let wl = Arc::clone(&wl);
+        move || {
+            let mut wl = wl.lock().expect("hook wl");
+            wl.push_random(&node, SCOPE).expect("the hook appends");
+            catch_up(&node, SCOPE, wl.reference.end).expect("the hook ingests");
+        }
+    })));
+    flush(&node, SCOPE).expect("flushes");
+    node.pages.set_post_install_hook(None);
+
+    // The hook record sits where the reference replay put it — on the
+    // same page as the third group, NOT spilled onto a phantom page 2 —
+    // and the whole store matches the replay (the differential law).
+    let wl = Arc::into_inner(wl).expect("wl").into_inner().expect("wl");
+    verify(&node, SCOPE, &wl.reference, wl.reference.end);
+    verify_unwritten(&node, SCOPE, &wl.reference);
+    let _ = wl;
 }
