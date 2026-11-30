@@ -54,6 +54,7 @@ pub fn with_ctx<R>(f: impl FnOnce(&OpCtx<'_>) -> R) -> R {
 // A node: one device, one log store, one page store
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct Node<D: BlockDevice + 'static> {
     pub dev: Arc<D>,
     pub log: Arc<LogStore<D>>,

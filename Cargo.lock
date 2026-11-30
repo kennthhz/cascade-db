@@ -318,6 +318,7 @@ dependencies = [
  "cascade-blockdev",
  "cascade-logstore",
  "cascade-page",
+ "cascade-pagestore",
  "cascade-redo",
  "cascade-storage-api",
  "cascade-telemetry",

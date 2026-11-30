@@ -21,7 +21,14 @@ cascade-redo        = { workspace = true }
 cascade-telemetry   = { workspace = true }
 crc32fast           = { workspace = true }
 
+[features]
+# Test-only hooks on the store (R1's post-copy hook): the integration
+# tests build the lib with this feature through the self
+# dev-dependency below.
+test-hooks = []
+
 [dev-dependencies]
+cascade-pagestore   = { path = ".", features = ["test-hooks"] }
 cascade-storage-api = { path = "../cascade-storage-api", features = ["fake", "conformance"] }
 cascade-logstore    = { workspace = true }
 cascade-blockdev    = { workspace = true }

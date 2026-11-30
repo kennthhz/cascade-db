@@ -732,3 +732,89 @@ fn a_failed_sync_is_permanent_for_the_instance() {
         "open refuses to build on the failed file"
     );
 }
+
+/// R1: a group ingested WHILE a snapshot is composing is covered by
+/// neither the copied chains nor (if the snapshot reports a late
+/// `ingested`) anything at all — the doublewrite header names an LSN the
+/// batch does not carry, and recovery completing that batch resubscribes
+/// past the group: its rows vanish from every page. The hook ingests a
+/// group between snapshot's chain copy and the end of its composition;
+/// the cut lands after the doublewrite sync and before the manifest is
+/// durable, so recovery completes the batch to the header's LSN. Every
+/// page must still equal the replay, hook group included.
+#[test]
+fn a_group_ingested_mid_snapshot_is_not_lost_by_the_batch_header() {
+    // The flush's operation count WITH the hook armed (the hook's own
+    // log appends and reads count toward the cut) — measured once on a
+    // disposable node, deterministic afterwards.
+    let total = {
+        let dev = Arc::new(CutDevice::new(0, false));
+        let (node, wl) = phase_one(dev.clone());
+        let wl = Arc::new(Mutex::new(wl));
+        catch_up(&node, SCOPE, wl.lock().expect("wl").reference.end)
+            .expect("ingests");
+        let before = dev.ops();
+        node.pages.set_post_copy_hook(Some(Box::new({
+            let node = node.clone();
+            let wl = Arc::clone(&wl);
+            move || {
+                let mut wl = wl.lock().expect("hook wl");
+                wl.push_random(&node, SCOPE).expect("the hook appends");
+                catch_up(&node, SCOPE, wl.reference.end).expect("the hook ingests");
+            }
+        })));
+        flush(&node, SCOPE).expect("the measured flush lands");
+        node.pages.set_post_copy_hook(None);
+        dev.ops() - before
+    };
+    assert!(total > 12, "a flush is a protocol: {total} operations");
+
+    // The manifest becomes durable a few operations before the flush's
+    // last (the doublewrite clear), so cuts landing 2..=5 ops before the
+    // end leave the batch completed-to-the-header but the manifest
+    // behind — exactly the loss window.
+    for back in 2..=5u64 {
+        let cut = total - back;
+        let after = false;
+        let dev = Arc::new(CutDevice::new(cut.wrapping_mul(7919), after));
+        let (node, wl) = phase_one(dev.clone());
+        let wl = Arc::new(Mutex::new(wl));
+        catch_up(&node, SCOPE, wl.lock().expect("wl").reference.end)
+            .expect("ingests");
+
+        node.pages.set_post_copy_hook(Some(Box::new({
+            let node = node.clone();
+            let wl = Arc::clone(&wl);
+            move || {
+                let mut wl = wl.lock().expect("hook wl");
+                wl.push_random(&node, SCOPE).expect("the hook appends");
+                catch_up(&node, SCOPE, wl.reference.end).expect("the hook ingests");
+            }
+        })));
+        dev.arm(cut);
+        let outcome = flush(&node, SCOPE);
+        let at = format!("cut {cut} of {total}, back={back}");
+        assert!(dev.crashed(), "{at}: the cut must land");
+        assert!(
+            matches!(outcome, Err(StoreError::Io(_))),
+            "{at}: the flush reports it, got {outcome:?}"
+        );
+        node.pages.set_post_copy_hook(None);
+
+        // The machine is dead; everything acknowledged — the hook group
+        // included — is in the log and must come back.
+        drop(node);
+        dev.revive();
+        let node = boot(dev.clone(), plain());
+        let report = node.pages.open_report();
+        let wl = Arc::into_inner(wl)
+            .expect("wl")
+            .into_inner()
+            .expect("wl");
+        let verified = verify_whole(&node, SCOPE, &wl.reference, wl.reference.end);
+        assert!(
+            report.completed_batch || report.repaired_pages > 0,
+            "{at}: the cut must put recovery through the batch ({verified} pages)"
+        );
+    }
+}

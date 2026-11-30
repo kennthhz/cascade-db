@@ -534,6 +534,11 @@ pub struct PageStore<D: BlockDevice, P: RedoPlan> {
     instance: u64,
     batch_seq: Mutex<u64>,
     open_report: OpenReport,
+    /// TEST ONLY: runs between snapshot's chain copy and its composition —
+    /// the exact window where a concurrent ingest must not be covered by
+    /// the batch header's LSN (R1). The production build has no hook.
+    #[cfg(any(test, feature = "test-hooks"))]
+    post_copy_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
@@ -566,6 +571,8 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             instance: 0,
             batch_seq: Mutex::new(0),
             open_report: OpenReport::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            post_copy_hook: Mutex::new(None),
         };
         let span = cascade_telemetry::Span::noop();
         let ctx = OpCtx::new(TenantContext::for_database(DatabaseId(0)), &span);
@@ -576,6 +583,12 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
     /// What `open` found and did.
     pub fn open_report(&self) -> OpenReport {
         self.open_report
+    }
+
+    /// TEST ONLY (R1): arms the post-chain-copy hook. Fires once.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_post_copy_hook(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        *lock(&self.post_copy_hook) = hook;
     }
 
     /// The configuration the store was opened with.
@@ -1047,7 +1060,12 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
     /// earns: below every record still pending anywhere, or the ingested
     /// LSN when none are.
     async fn snapshot(&self, ctx: &OpCtx<'_>, scope: ScopeId) -> Result<Snapshot, StoreError> {
-        let copied: Vec<(PageKey, Vec<ChainRec>)> = {
+        // The chains AND the snapshot's LSNs in one lock hold (R1): the
+        // header's LSN must cover exactly the records the copied chains
+        // carry — an ingest landing after the copy must not be counted,
+        // or a crash before the manifest would make recovery complete a
+        // batch whose header covers records its images never carried.
+        let (copied, materialized, ingested) = {
             let st = self.st();
             let s = Self::scope(&st, scope)?;
             let mut keys: Vec<PageKey> = s.chains.keys().copied().collect();
@@ -1062,11 +1080,35 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                     k.page_no,
                 )
             });
-            keys.truncate(self.config.dw_capacity());
-            keys.into_iter()
+            if keys.len() > self.config.dw_capacity() {
+                // Never a silent partial batch: a header over a truncated
+                // batch would claim records its images do not carry (the
+                // unreachable sibling of R1's loss). Sticky, like every
+                // flush failure.
+                let sticky = Sticky::Unsupported(
+                    "a flush snapshot exceeds the doublewrite capacity: the dirty bound is broken",
+                );
+                self.fail_flush(scope, sticky.clone());
+                return Err(sticky.store_error());
+            }
+            let copied: Vec<(PageKey, Vec<ChainRec>)> = keys
+                .into_iter()
                 .filter_map(|k| s.chains.get(&k).map(|c| (k, c.clone())))
-                .collect()
+                .collect();
+            (copied, s.materialized, s.ingested)
         };
+        // TEST ONLY (R1): the window this hook occupies is exactly the
+        // race the same-fix ingested read closes — ingest running here is
+        // covered by whatever `ingested` the snapshot reports.
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(hook) = self
+            .post_copy_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            hook();
+        }
         let mut batch = Vec::with_capacity(copied.len());
         for (key, recs) in copied {
             if recs.is_empty() {
@@ -1091,12 +1133,6 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 materialized_through,
             });
         }
-        // The copied prefix materializes exactly the chain entries it
-        // carried; records beyond it (later appends, other pages) still
-        // pend — the manifest's value is recomputed after the trim (§6.3:
-        // the lowest LSN with an unwritten record in any chain).
-        let materialized = Self::scope(&self.st(), scope)?.materialized;
-        let ingested = Self::scope(&self.st(), scope)?.ingested;
         Ok(Snapshot {
             materialized,
             ingested,
