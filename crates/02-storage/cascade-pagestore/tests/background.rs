@@ -12,19 +12,21 @@
 
 mod common;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cascade_logstore::LogStore;
 use cascade_pagestore::{Config, BgConfig};
 use cascade_storage_api::fake::MemBlockDevice;
 use cascade_storage_api::key_provider::KeyRef;
+use cascade_storage_api::types::{HolderReport, LogChunk, RetentionHolder};
 use cascade_storage_api::log_sink::LogSink;
 use cascade_storage_api::log_source::LogSource;
+use cascade_storage_api::log_source::LogSubscription;
 use cascade_storage_api::page_source::PageSource;
 use cascade_storage_api::scope_admin::{LogScopes, PageScopes};
-use cascade_storage_api::{PageKey, StoreError};
-use cascade_types::{Epoch, Lsn, ScopeId, SegmentId};
+use cascade_storage_api::{OpCtx, PageKey, StoreError};
+use cascade_types::{Epoch, Hlc, LocalBoxFuture, Lsn, ScopeId, SegmentId};
 use cascade_wal_format::{encode, encode_with_flags, WalRecord, FLAG_GROUP_END};
 use futures_lite::future::block_on;
 
@@ -99,6 +101,207 @@ fn pump_until(rt: &Arc<PumpRt>, what: &str, mut ok: impl FnMut() -> bool) {
         rt.pump();
     }
     panic!("the rig never reached the expected state: {what}");
+}
+
+/// A log source whose SUBSCRIPTIONS fail N times before delegating —
+/// the §4.4 error table's driver. `read_log` delegates unchanged: the
+/// pull path is not under test here.
+struct FlakySubs {
+    inner: Arc<LogStore<MemBlockDevice>>,
+    failures: Arc<Mutex<Vec<StoreError>>>,
+}
+
+impl LogSource for FlakySubs {
+    fn read_log<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        from: Lsn,
+        max_bytes: usize,
+    ) -> LocalBoxFuture<'a, Result<LogChunk, StoreError>> {
+        self.inner.read_log(ctx, scope, from, max_bytes)
+    }
+
+    fn subscribe(&self, ctx: &OpCtx<'_>, scope: ScopeId, from: Lsn) -> Box<dyn LogSubscription> {
+        Box::new(FlakySub {
+            sub: self.inner.subscribe(ctx, scope, from),
+            failures: Arc::clone(&self.failures),
+        })
+    }
+
+    fn set_retained_from<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        holder: RetentionHolder,
+        lsn: Lsn,
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        self.inner.set_retained_from(ctx, scope, holder, lsn)
+    }
+
+    fn release_holder<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        holder: RetentionHolder,
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        self.inner.release_holder(ctx, scope, holder)
+    }
+
+    fn retained_floor(&self, scope: ScopeId) -> Result<Lsn, StoreError> {
+        self.inner.retained_floor(scope)
+    }
+
+    fn retention_holders(&self, scope: ScopeId) -> Result<Vec<HolderReport>, StoreError> {
+        self.inner.retention_holders(scope)
+    }
+
+    fn append_before_time<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        ts: Hlc,
+    ) -> LocalBoxFuture<'a, Result<Lsn, StoreError>> {
+        self.inner.append_before_time(ctx, scope, ts)
+    }
+}
+
+struct FlakySub {
+    sub: Box<dyn LogSubscription>,
+    failures: Arc<Mutex<Vec<StoreError>>>,
+}
+
+impl LogSubscription for FlakySub {
+    fn next(&mut self) -> LocalBoxFuture<'_, Result<LogChunk, StoreError>> {
+        let failure = self.failures.lock().unwrap().pop();
+        match failure {
+            Some(e) => Box::pin(async move { Err(e) }),
+            None => self.sub.next(),
+        }
+    }
+}
+
+/// §4.4, the transient half: a subscription that fails twice makes the
+/// step RETRY on a doubling backoff — not before `retry_min`, not before
+/// the DOUBLED second delay, and the scope does real work the moment the
+/// log recovers. Reverting the attempt count into the slot (where it
+/// resets every retry) fails the second-wait assertion.
+#[test]
+fn a_transient_error_backs_off_then_resumes() {
+    let dev = Arc::new(MemBlockDevice::new());
+    let log = open_log(dev.clone());
+    let failures = Arc::new(Mutex::new(vec![
+        StoreError::Failed { scope: SCOPE },
+        StoreError::Failed { scope: SCOPE },
+    ]));
+    let source: Arc<dyn LogSource> = Arc::new(FlakySubs {
+        inner: log.clone(),
+        failures: Arc::clone(&failures),
+    });
+    let pages = open_pages(dev.clone(), source, no_backpressure(64));
+    let node = node_of(dev.clone(), log.clone(), pages.clone());
+    create_scope(&node, SCOPE);
+    let rt = PumpRt::new();
+    pages
+        .start(rt.clone(), BgConfig {
+            retry_min: Duration::from_millis(10),
+            retry_max: Duration::from_millis(1000),
+            ..BgConfig::default()
+        })
+        .expect("starts");
+    let mut at = 0u64;
+    for xid in 1..=3u64 {
+        let (end, _) = append_group(&log, SCOPE, at, xid, &[row(200, b'a')]);
+        at = end.0;
+    }
+
+    // First pump: the step fails once and the scope backs off.
+    rt.pump();
+    let stats = pages.stats(SCOPE).expect("stats");
+    assert_eq!(stats.ingested, Lsn(0), "nothing ingested through the failure");
+    assert!(!stats.subscribed, "the failed step left no running subscription");
+
+    // Before retry_min nothing retries — virtual time has not moved.
+    rt.pump();
+    assert!(!pages.stats(SCOPE).expect("stats").subscribed, "no early retry");
+
+    // Past retry_min the SECOND failure lands; its backoff is DOUBLE the
+    // first (20 ms, not 10): at +10 ms after the retry it still waits.
+    rt.advance(Duration::from_millis(10));
+    rt.pump();
+    assert!(!pages.stats(SCOPE).expect("stats").subscribed, "the second failure backed off");
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "both injected failures were consumed"
+    );
+    rt.advance(Duration::from_millis(15));
+    rt.pump();
+    assert!(
+        !pages.stats(SCOPE).expect("stats").subscribed,
+        "15 ms into a 20 ms backoff: no retry yet (the doubling held)"
+    );
+
+    // Past the doubled delay the log (now healthy) is consumed.
+    rt.advance(Duration::from_millis(10));
+    pump_until(&rt, "ingest resumed after the backoff", || {
+        pages.stats(SCOPE).expect("stats").ingested == Lsn(at)
+    });
+    assert!(pages.stats(SCOPE).expect("stats").subscribed);
+}
+
+/// §4.4, the sticky half: a truncated subscription kills the scope's
+/// ingest for the instance — readers see the same error — and the tasks
+/// stay alive.
+#[test]
+fn a_sticky_error_kills_the_scope_ingest() {
+    let dev = Arc::new(MemBlockDevice::new());
+    let log = open_log(dev.clone());
+    let failures = Arc::new(Mutex::new(vec![StoreError::Truncated { floor: Lsn(0) }]));
+    let source: Arc<dyn LogSource> = Arc::new(FlakySubs {
+        inner: log.clone(),
+        failures,
+    });
+    let pages = open_pages(dev.clone(), source, no_backpressure(64));
+    let node = node_of(dev.clone(), log.clone(), pages.clone());
+    create_scope(&node, SCOPE);
+    let rt = PumpRt::new();
+    pages.start(rt.clone(), BgConfig::default()).expect("starts");
+    append_group(&log, SCOPE, 0, 1, &[row(200, b'a')]);
+    rt.pump();
+    let stats = pages.stats(SCOPE).expect("stats");
+    assert_eq!(stats.ingested, Lsn(0));
+    assert!(!stats.subscribed, "no step survives a sticky error");
+    let e = with_ctx(|ctx| block_on(pages.catch_up(ctx, SCOPE, Lsn(1000))))
+        .expect_err("readers see the sticky failure");
+    assert!(matches!(e, StoreError::Truncated { .. }), "got {e:?}");
+    rt.pump();
+    rt.pump();
+    assert_eq!(rt.live(), 2, "both tasks survived the sticky error");
+}
+
+/// `start` refuses a config whose fractions or budget do not validate.
+#[test]
+fn start_refuses_an_invalid_bg_config() {
+    let dev = Arc::new(MemBlockDevice::new());
+    let log = open_log(dev.clone());
+    let source: Arc<dyn LogSource> = log.clone();
+    let pages = open_pages(dev.clone(), source, no_backpressure(64));
+    let rt = PumpRt::new();
+    let e = pages
+        .start(rt.clone(), BgConfig {
+            soft_fraction: 0.9,
+            resume_fraction: 0.5,
+            ..BgConfig::default()
+        })
+        .expect_err("soft above resume is refused");
+    assert!(matches!(e, StoreError::Unsupported(_)), "got {e:?}");
+    let e = pages
+        .start(rt, BgConfig {
+            sched_budget_steps: 0,
+            ..BgConfig::default()
+        })
+        .expect_err("a zero budget is refused");
+    assert!(matches!(e, StoreError::Unsupported(_)), "got {e:?}");
 }
 
 /// FR-1: attach, start, append through the sink only, pump — the scope's
@@ -387,11 +590,20 @@ fn a_paused_reader_waits_for_the_drain() {
                 .expect("the reader completes")
         })
     };
-    let mut pumps = 0usize;
+    // Bounded by WALL TIME, not by an empty-pump count: pumps on an
+    // empty queue are ~free, so a pump budget measures scheduler luck,
+    // not progress (the flake family this suite has met before). And
+    // VIRTUAL TIME MOVES as we wait: the materializer parks on its
+    // cadence timer between drains, and §7.1's latency bound is that
+    // timer firing — a pause waits for the tick, not for a wake.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !reader.is_finished() {
+        rt.advance(Duration::from_millis(1));
         rt.pump();
-        pumps += 1;
-        assert!(pumps < 100_000, "the reader never finished");
+        assert!(
+            Instant::now() < deadline,
+            "the reader never finished"
+        );
     }
     let img = reader.join().expect("the reader thread ends");
     pump_until(&rt, "cond", || node.pages.stats(SCOPE).expect("stats").materialized == Lsn(at));
@@ -506,6 +718,30 @@ fn bg_is_fair_and_budgets_its_wakes() {
         "the idle scope keeps its parked step"
     );
     assert_eq!(s1.steps - s0.steps, 2, "one more quantum each for A and B, none for idle");
+    // C8's idle-cost law, pinned: each chunk costs its scope TWO polls
+    // (the poll that served it and the poll that parked the next step);
+    // the idle scope contributes ZERO. A change that re-queues parked
+    // steps per tick inflates this past 4.
+    // Both written scopes were served and re-parked: at least two polls
+    // per chunk. (The exact count carries one race-y extra from a tail
+    // wake; the LAW below is what must hold exactly.)
+    assert!(
+        s1.step_polls - s0.step_polls >= 4,
+        "both chunks were served and re-parked"
+    );
+    // C8's idle-cost law, pinned exactly: with NOTHING arriving, fifty
+    // quiet pumps cost ZERO polls — no parked step is re-polled, and the
+    // idle scope (subscribed, parked at its tail) is never touched. A
+    // change that re-queues parked steps per wake inflates this.
+    let quiet = pages.bg_stats().step_polls;
+    for _ in 0..50 {
+        rt.pump();
+    }
+    assert_eq!(
+        pages.bg_stats().step_polls,
+        quiet,
+        "quiet pumps cost no polls (C8)"
+    );
 
     // The budget: 400 big groups to A is several 1 MiB chunks — more
     // than the budget of two steps per wake. The scheduler must have
@@ -527,6 +763,204 @@ fn bg_is_fair_and_budgets_its_wakes() {
         chunks,
         s2.scheduler_wakes
     );
+}
+
+/// §7.4: a flush that fails while a reader is PARKED at the bound wakes
+/// the reader to the sticky error — a final answer, never a hang.
+#[test]
+fn a_paused_reader_sees_a_flush_failure() {
+    let dev = Arc::new(CutDevice::new(0xD11A, true));
+    let log = open_log(dev.clone());
+    let source: Arc<dyn LogSource> = log.clone();
+    let pages = open_pages(dev.clone(), source, Config {
+        cache_pages: 0,
+        max_dirty_pages: 2,
+        max_chain_records: 64,
+        ..Config::default()
+    });
+    let node = node_of(dev.clone(), log.clone(), pages.clone());
+    create_scope(&node, SCOPE);
+    let rt = PumpRt::new();
+    pages.start(rt.clone(), BgConfig::default()).expect("starts");
+    let mut at = 0u64;
+    for xid in 1..=6u64 {
+        let rows = vec![row(3000, b'a' + xid as u8), row(3000, b'z' - xid as u8)];
+        let (end, _) = append_group(&log, SCOPE, at, xid, &rows);
+        at = end.0;
+    }
+    let key = PageKey {
+        segment: SEGMENT,
+        page_no: 5,
+    };
+    // Arm the cut BEFORE the reader runs: the pause itself is transient
+    // inside one pump (the drain follows the wake in the same quiescent
+    // pass), so the observable sequence is reader → bound → drain →
+    // CRASH → sticky. The cut's first page-store write is the drain's.
+    dev.arm(1);
+    let reader = {
+        let pages = Arc::clone(&node.pages);
+        std::thread::spawn(move || {
+            with_ctx(|ctx| block_on(pages.get_page(ctx, SCOPE, key, Lsn(at))))
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !reader.is_finished() {
+        rt.pump();
+        assert!(Instant::now() < deadline, "the parked reader never woke");
+    }
+    let e = reader.join().expect("the reader thread ends").expect_err("the drain failed");
+    assert!(matches!(e, StoreError::Io(_)), "the sticky flush error: {e:?}");
+    assert!(dev.crashed(), "the drain crashed the device");
+    // The scope's flush is failed for the instance; a later flush says
+    // so instead of building on unknown state (S19).
+    let e = with_ctx(|ctx| block_on(pages.flush(ctx, SCOPE))).expect_err("sticky");
+    assert!(matches!(e, StoreError::Io(_)), "got {e:?}");
+}
+
+/// §8.2's drain-waiter wake on `Drop` is DEFENSIVE ONLY: a parked
+/// reader's future holds the store through its `Arc`, so the last strong
+/// handle cannot drop while anyone is parked — the drop path's wake has
+/// no reachable scenario from `get_page` and is kept for future callers
+/// that park without a handle. The reachable shutdown law (tasks die
+/// with the store) is `bg_tasks_die_with_the_store_and_survive_a_flush_failure`.
+/// R4 under BACKGROUND mode:/// R4 under BACKGROUND mode: the floor binds while the scheduler ingests
+/// past it and the scope pauses at the bound. The drains respect
+/// `covered` (the materialized LSN never crosses the floor, the
+/// withheld chains never drain), the floor-bound advance writes the
+/// manifest ONCE (no per-tick loop), and moving the floor releases
+/// everything.
+#[test]
+fn a_floor_holds_under_background_drains() {
+    let dev = Arc::new(MemBlockDevice::new());
+    let log = open_log(dev.clone());
+    let source: Arc<dyn LogSource> = log.clone();
+    let pages = open_pages(dev.clone(), source, Config {
+        cache_pages: 0,
+        max_dirty_pages: 2,
+        max_chain_records: 64,
+        ..Config::default()
+    });
+    let node = node_of(dev.clone(), log.clone(), pages.clone());
+    create_scope(&node, SCOPE);
+    let rt = PumpRt::new();
+    pages.start(rt.clone(), BgConfig::default()).expect("starts");
+    let (end1, _) = append_group(&log, SCOPE, 0, 1, &[row(3000, b'a')]);
+    with_ctx(|ctx| {
+        block_on(pages.set_read_floor(ctx, SCOPE, cascade_storage_api::types::ReaderId(1), end1))
+            .expect("floor");
+    });
+    let mut at = end1.0;
+    for xid in 2..=6u64 {
+        let rows = vec![row(3000, b'a' + xid as u8), row(3000, b'z' - xid as u8)];
+        let (end, _) = append_group(&log, SCOPE, at, xid, &rows);
+        at = end.0;
+    }
+    // The floor pins `covered` below the pending records: the drains
+    // cannot empty the chains, so the resume scan keeps the scope paused
+    // — a STABLE state (§7.2's hysteresis with nothing drainable), and
+    // exactly where the floor's promise meets the pause.
+    pump_until(&rt, "the scope settled into the floor-bound pause", || {
+        pages.stats(SCOPE).expect("stats").paused
+    });
+    let stats = pages.stats(SCOPE).expect("stats");
+    assert!(
+        stats.ingested < Lsn(at),
+        "ingest stopped at the undrainable bound: {:?}",
+        stats.ingested
+    );
+    assert!(
+        stats.materialized <= end1,
+        "materialized {:?} crossed the floor {end1:?}",
+        stats.materialized
+    );
+    // Ingest STOPPED at the bound: groups 1..3 chained two pages (the
+    // bound), the drain emptied page 0's prefix (g1, below the floor),
+    // and groups 4..6 were never ingested — two undrainable pages.
+    assert_eq!(stats.dirty_pages, 2, "the bound's two pages, held by the floor");
+    assert!(pages.bg_stats().pauses >= 1, "the bound paused ingest at least once");
+    // A floor holding `covered` makes further flushes a no-op, not a
+    // manifest-write loop: many ticks, one write.
+    let before = pages.bg_stats();
+    for _ in 0..10 {
+        rt.pump();
+    }
+    let after = pages.bg_stats();
+    assert_eq!(after.batches, before.batches, "no page writes while pinned");
+    // Moving the floor releases the withheld records. The materializer
+    // is parked on its cadence tick (the no-op Clean arm sleeps one
+    // interval): move VIRTUAL time so the tick fires, then drain.
+    with_ctx(|ctx| {
+        block_on(pages.set_read_floor(ctx, SCOPE, cascade_storage_api::types::ReaderId(1), Lsn(at)))
+            .expect("floor moves");
+    });
+    rt.advance(Duration::from_millis(20));
+    pump_until(&rt, "the drain crossed the released floor", || {
+        let stats = pages.stats(SCOPE).expect("stats");
+        stats.materialized == Lsn(at) && !stats.paused
+    });
+    let stats = pages.stats(SCOPE).expect("stats");
+    assert_eq!(stats.dirty_pages, 0, "everything drained once released");
+}
+
+/// The review's sharpest finding, pinned: a read floor landing
+/// MID-RECORD must not put a non-boundary LSN in the doublewrite header.
+/// Recovery resumes ingest FROM that header, so a mid-record value would
+/// start the scope's decode inside a record (sticky corruption) and skip
+/// the straddling record's bytes for good. `covered` stops at the
+/// straddling record's start; the batch's images carry exactly the replay
+/// below it, and a crash before the manifest recovers to the boundary.
+#[test]
+fn a_floor_mid_record_recovers_on_a_record_boundary() {
+    let dev = Arc::new(CutDevice::new(0xF100D, true));
+    let log = open_log(dev.clone());
+    let source: Arc<dyn LogSource> = log.clone();
+    let pages = open_pages(dev.clone(), source, no_backpressure(64));
+    let node = node_of(dev.clone(), log.clone(), pages.clone());
+    create_scope(&node, SCOPE);
+    let end1 = append_group(&log, SCOPE, 0, 1, &[row(3000, b'a')]).0;
+    // Group 2 spans [end1, end2); the floor lands INSIDE its insert.
+    let end2 = append_group(&log, SCOPE, end1.0, 2, &[row(3000, b'b')]).0;
+    let mid_record = Lsn(end1.0 + 10);
+    with_ctx(|ctx| {
+        block_on(pages.set_read_floor(ctx, SCOPE, cascade_storage_api::types::ReaderId(1), mid_record))
+            .expect("floor");
+    });
+    let (end3, _) = append_group(&log, SCOPE, end2.0, 3, &[row(3000, b'c')]);
+    with_ctx(|ctx| block_on(pages.catch_up(ctx, SCOPE, end3))).expect("catches up");
+
+    // The flush crashes after the doublewrite area's SYNC lands (the
+    // second counted op): the batch is durable in the doublewrite copy,
+    // the manifest is not — exactly the state recovery completes.
+    dev.arm(2);
+    let _ = with_ctx(|ctx| block_on(pages.flush(ctx, SCOPE)));
+    assert!(dev.crashed(), "the flush crashed the device");
+    drop(node);
+    dev.revive();
+    let reopened = reopen_inline(&dev, &log, no_backpressure(64)).expect("reopens");
+    let stats = reopened.stats(SCOPE).expect("stats");
+    assert!(
+        stats.ingested <= end1,
+        "recovery resumed ON A RECORD BOUNDARY at or below the floor, got {:?}",
+        stats.ingested
+    );
+    // The scope re-ingests everything above the boundary onto pages that
+    // do NOT already hold it, and the whole replay checks out.
+    let node = node_of(dev.clone(), log.clone(), reopened);
+    catch_up(&node, SCOPE, end3).expect("re-ingests");
+    let stats = node.pages.stats(SCOPE).expect("stats");
+    assert_eq!(stats.ingested, end3, "nothing was skipped");
+    flush(&node, SCOPE).expect("flushes");
+    let mut reference = Reference::new();
+    let rows1 = vec![row(3000, b'a')];
+    let (_, rec1) = group(end1.0 - (36 + 4 + (26 + 3000) + 4), 1, &rows1);
+    reference.apply(&rec1);
+    let rows2 = vec![row(3000, b'b')];
+    let (_, rec2) = group(end1.0, 2, &rows2);
+    reference.apply(&rec2);
+    let rows3 = vec![row(3000, b'c')];
+    let (_, rec3) = group(end2.0, 3, &rows3);
+    reference.apply(&rec3);
+    verify_whole(&node, SCOPE, &reference, end3);
 }
 
 /// FR-7: a crash while the background tasks run recovers on reopen —

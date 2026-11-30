@@ -1484,6 +1484,14 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             } else {
                 snapshot.ingested
             };
+            if advance_to == snapshot.materialized {
+                // Nothing to advance (a floor has held `covered` here
+                // since the last flush): no manifest write, no I/O — the
+                // materializer's cadence must not turn into a
+                // manifest-write loop while a floor pins the scope.
+                self.report_retention(ctx, scope).await?;
+                return Ok(FlushOutcome::Clean);
+            }
             let handle = self.dev.local();
             self.persist_manifest(
                 ctx,
@@ -1500,6 +1508,10 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 s.last_advance = Some(self.now());
             }
             self.report_retention(ctx, scope).await?;
+            // §7.3: every batch moves the drain epoch — an advance is a
+            // batch that wrote the manifest, and parked waiters re-check
+            // the world against it.
+            self.bump_drain();
             return Ok(FlushOutcome::Advanced {
                 materialized: advance_to,
             });
@@ -1610,11 +1622,11 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                     || lag > bg.cfg.advance_lag_bytes
                     || now.duration_since(s.last_advance.unwrap()) >= bg.cfg.advance_interval;
                 if due {
-                    advance.push((
-                        s.last_advance
-                            .map_or(now - bg.cfg.advance_interval, |t| t),
-                        *scope,
-                    ));
+                    let since = s.last_advance.unwrap_or_else(|| {
+                        now.checked_sub(bg.cfg.advance_interval)
+                            .unwrap_or(now)
+                    });
+                    advance.push((since, *scope));
                 }
             }
         }
@@ -1639,7 +1651,14 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
     /// advance deadline while some scope lags, no timer at all otherwise.
     pub(crate) fn materialize_park(&self, cfg: &BgConfig, now: Instant) -> Option<Duration> {
         let st = self.st();
-        if st.scopes.values().any(|s| !s.chains.is_empty()) {
+        // A flush-failed scope's chains can never drain (S19): they hold
+        // no cadence — waking every interval to refuse again would burn
+        // the core the tasks share for the life of the instance.
+        if st
+            .scopes
+            .values()
+            .any(|s| !s.chains.is_empty() && s.flush_failed.is_none())
+        {
             return Some(cfg.materialize_interval);
         }
         st.scopes
@@ -1714,9 +1733,33 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             // make recovery complete the batch to `covered` and re-pull
             // the record onto the page that already holds it
             // (double-apply), and the manifest would advance past the
-            // floor, breaking the reader's `TooOld` promise. A record
-            // straddling `covered` stays too: a floor may land
-            // mid-record.
+            // floor, breaking the reader's `TooOld` promise.
+            //
+            // `covered` must also be a RECORD BOUNDARY no pending record
+            // straddles: the doublewrite header's LSN is what recovery
+            // resumes ingest from (`ingested = max(ingested, through)`),
+            // so a floor landing mid-record would name bytes that are
+            // neither in any image nor ever re-pulled — silent loss, and
+            // the next decode would fail mid-record. So `covered` stops
+            // at the FIRST not-fully-covered record's start.
+            let raw = covered;
+            // Per chain: where its first not-fully-covered record starts.
+            // The GLOBAL frontier is the MINIMUM — a flattened `find`
+            // would be HashMap-order-dependent, and a second chain's
+            // later boundary must not let `covered` past an earlier
+            // chain's straddling record.
+            let covered = s
+                .chains
+                .values()
+                .map(|c| {
+                    c.iter()
+                        .find(|e| e.end > raw)
+                        .map(|e| e.start)
+                        .unwrap_or(raw)
+                })
+                .min()
+                .unwrap_or(raw)
+                .min(raw);
             let pending_past_cover = s
                 .chains
                 .values()
@@ -3621,6 +3664,67 @@ mod tests {
             matches!(&outcome, Ok(FlushOutcome::Advanced { materialized }) if *materialized == end2),
             "got {outcome:?}"
         );
+    }
+
+    /// Review: a chunk ENTIRELY behind the reader's pull is skipped, not
+    /// re-applied — the overlap rule's extreme case. The pushed chunk
+    /// carries group 1's exact bytes after the scope has ingested past
+    /// it: nothing is double-applied, `ingested` answers the fresher
+    /// value, and the pages are unchanged. (The scheduler's Resync
+    /// hand-off above this is unreachable with the real log source — its
+    /// chunks always reach the durable LSN — and lives in bg.rs as
+    /// contract code for shorter-chunked sources.)
+    #[test]
+    fn a_fully_stale_pushed_chunk_is_skipped() {
+        let r = rig(Config::default());
+        let end1 = group(&r.log, 0, 1, &[b"row-1"]);
+        let end2 = group(&r.log, end1.0, 2, &[b"row-2"]);
+        with_ctx(|ctx| block_on(r.store.catch_up(ctx, SCOPE, end2))).expect("catches up");
+        let img_before = get(&r.store, SCOPE, page(0), end2).expect("reads");
+
+        // Group 1's exact bytes, re-served from behind.
+        let cell = cell_for(1, b"row-1");
+        let ins = encode(
+            &WalRecord::HeapInsert {
+                xid: 1,
+                segment: SEGMENT,
+                cell,
+            },
+            Lsn(0),
+            1,
+        );
+        let com = encode_with_flags(
+            &WalRecord::CommitTxn {
+                xid: 1,
+                commit_ts: Hlc(0),
+            },
+            Lsn(ins.len() as u64),
+            1,
+            FLAG_GROUP_END,
+        );
+        let mut bytes = ins;
+        bytes.extend(com);
+        let chunk = LogChunk {
+            start: Lsn(0),
+            bytes,
+            end: end1,
+            durable: end2,
+        };
+        let progress = with_ctx(|_ctx| {
+            block_on(r.store.ingest_pushed(SCOPE, chunk))
+        })
+        .expect("a stale chunk is skipped, not an error");
+        assert!(
+            matches!(progress, Progress::Done { ingested } if ingested == end2),
+            "the fresher ingested LSN answers: {progress:?}"
+        );
+        let img_after = get(&r.store, SCOPE, page(0), end2).expect("reads");
+        assert_eq!(
+            img_after.buf.as_slice(),
+            img_before.buf.as_slice(),
+            "nothing was applied twice"
+        );
+        assert_eq!(img_after.page_lsn, img_before.page_lsn);
     }
 
     /// Review: the push path refuses a chunk that STARTS past the

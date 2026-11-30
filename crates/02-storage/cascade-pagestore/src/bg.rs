@@ -430,7 +430,19 @@ async fn step<D: BlockDevice + 'static, P: RedoPlan + 'static>(
     // there is no cycle; §8.2).
     let chunk = match sub.next().await {
         Ok(chunk) => chunk,
-        Err(e) => return (scope, None, classify_sub_error(&e)),
+        Err(e) => {
+            let outcome = classify_sub_error(&e);
+            // §4.4's sticky half: the subscription error never reaches
+            // `ingest_pushed`, so the step marks the scope itself —
+            // readers must see the same error, not a healthy scope that
+            // silently stopped.
+            if matches!(outcome, StepOutcome::Dead) {
+                if let Some(store) = store.upgrade() {
+                    store.note_ingest_failure(scope, &e);
+                }
+            }
+            return (scope, None, outcome);
+        }
     };
     // 2. Upgrade only now; a dropped store ends the step.
     let Some(store) = store.upgrade() else {
@@ -921,7 +933,15 @@ pub(crate) async fn materializer_task<D: BlockDevice + 'static, P: RedoPlan + 's
             Ok(crate::FlushOutcome::Advanced { .. }) => {
                 shared.stats.advances.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(crate::FlushOutcome::Clean) => {}
+            // A Clean that reached the materializer means the scope
+            // cannot make progress right now (a floor pinning `covered`,
+            // or an explicit flush racing): one cadence tick before the
+            // next look, or the pick would spin the core on it.
+            Ok(crate::FlushOutcome::Clean) => {
+                drop(store);
+                rt.sleep(cfg.materialize_interval).await;
+                continue;
+            }
             // §8.3: the scope's sticky failure is set by `flush`, its
             // waiters wake through the epoch bump, other scopes go on.
             // A transient error retries after one cadence tick instead
