@@ -311,3 +311,124 @@ fn crash_cuts_across_rolls_and_reuse_lose_no_acknowledged_record() {
         }
     }
 }
+
+/// C1 (02-storage review): the flusher rolls whenever a frame does not
+/// fit, so a segment usually ends with unused space; recovery must carry
+/// on into the next segment instead of calling the stream ended.
+#[test]
+fn a_partially_filled_segment_does_not_end_the_stream() {
+    let dev = Arc::new(MemBlockDevice::new());
+    let store = block_on(LogStore::open_with(dev.clone(), Config { cache_cap: 1 << 20, segment_size: SEG })).expect("opens");
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 0);
+    block_on(store.create_scope(&ctx, SCOPE, Epoch(1), KEY)).expect("scope");
+    let mut at = 0u64;
+    // groups of ~6 KiB -> 8 KiB frames: 32 KiB segment holds ctrl(4K)+3x8K = 28K, 4th rolls with 4 KiB unused
+    for i in 1..=6u64 {
+        let g = group_bytes(i, &vec![0xC0 + i as u8; 6000], at);
+        block_on(store.append(&ctx, SCOPE, Epoch(1), Lsn(at), &g, meta(i))).expect("append");
+        at += g.len() as u64;
+        block_on(store.wait_durable(&ctx, SCOPE, Lsn(at))).expect("durable");
+    }
+    let acked = Lsn(at);
+    drop(store);
+    let reopened = block_on(LogStore::open_with(dev.clone(), Config { cache_cap: 1 << 20, segment_size: SEG })).expect("reopens");
+    assert_eq!(reopened.durable_lsn(SCOPE).expect("d"), acked, "acked log lost across a partial-segment roll");
+}
+
+/// C2 (02-storage review): one scope alone with a group over the 64 KiB
+/// quantum used to plan an empty flush and fail its waiter with `Failed`.
+#[test]
+fn a_group_over_the_quantum_becomes_durable_alone() {
+    let dev = Arc::new(MemBlockDevice::new());
+    let store = block_on(LogStore::open(dev.clone())).expect("opens");
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 0);
+    block_on(store.create_scope(&ctx, SCOPE, Epoch(1), KEY)).expect("scope");
+    let g = group_bytes(1, &vec![0xAB; 100 * 1024], 0);
+    block_on(store.append(&ctx, SCOPE, Epoch(1), Lsn(0), &g, meta(1))).expect("append");
+    let r = block_on(store.wait_durable(&ctx, SCOPE, Lsn(g.len() as u64)));
+    assert!(r.is_ok(), "a 100 KiB mini-transaction under the 1 MiB cap must become durable: {r:?}");
+}
+
+fn group_in_epoch(xid: u64, body: &[u8], at: u64, epoch: u64) -> Vec<u8> {
+    let ins = encode(
+        &WalRecord::HeapInsert {
+            xid,
+            segment: SegmentId(1),
+            cell: body.to_vec(),
+        },
+        Lsn(at),
+        epoch,
+    );
+    let com = encode_with_flags(
+        &WalRecord::CommitTxn {
+            xid,
+            commit_ts: Hlc(xid),
+        },
+        Lsn(at + ins.len() as u64),
+        epoch,
+        FLAG_GROUP_END,
+    );
+    let mut b = ins;
+    b.extend(com);
+    b
+}
+
+/// H1 (02-storage review): a failed frame fails EVERY scope on the stream
+/// (§4.3 promise 7), and a reopened writer's frames — written after the
+/// failure, in a fresh segment — survive a restart. Before the fix only
+/// the frame's scopes failed, other scopes kept writing into a segment
+/// recovery never reached, and those acknowledged frames were lost.
+#[test]
+fn a_failed_frame_fails_the_stream_and_writes_after_reopen_survive_restart() {
+    const A: ScopeId = ScopeId(7);
+    const B: ScopeId = ScopeId(8);
+    let dev = Arc::new(MemBlockDevice::new());
+    let store = open_on(dev.clone());
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 0);
+    block_on(store.create_scope(&ctx, A, Epoch(1), KEY)).expect("scope a");
+    block_on(store.create_scope(&ctx, B, Epoch(1), KEY)).expect("scope b");
+    let a1 = group_in_epoch(1, &[0xA1; 40], 0, 1);
+    let b1 = group_in_epoch(2, &[0xB1; 40], 0, 1);
+    block_on(store.append(&ctx, A, Epoch(1), Lsn(0), &a1, meta(1))).expect("a1");
+    block_on(store.wait_durable(&ctx, A, Lsn(a1.len() as u64))).expect("a1 durable");
+    block_on(store.append(&ctx, B, Epoch(1), Lsn(0), &b1, meta(2))).expect("b1");
+    block_on(store.wait_durable(&ctx, B, Lsn(b1.len() as u64))).expect("b1 durable");
+
+    dev.inject_sync_failure();
+    let a_lost = group_in_epoch(3, &[0xEE; 40], a1.len() as u64, 1);
+    block_on(store.append(&ctx, A, Epoch(1), Lsn(a1.len() as u64), &a_lost, meta(3))).expect("staged");
+    let failed = block_on(store.wait_durable(&ctx, A, Lsn((a1.len() + a_lost.len()) as u64)));
+    assert!(matches!(failed, Err(StoreError::Failed { .. })), "{failed:?}");
+    let b2 = group_in_epoch(4, &[0xB2; 40], b1.len() as u64, 1);
+    assert!(
+        matches!(
+            block_on(store.append(&ctx, B, Epoch(1), Lsn(b1.len() as u64), &b2, meta(4))),
+            Err(StoreError::Failed { .. })
+        ),
+        "the failure is stream-wide: scope B refuses too"
+    );
+
+    // Each writer reopens at a new epoch and writes again.
+    let da = block_on(store.open_writer(&ctx, A, Epoch(2))).expect("a reopens");
+    assert_eq!(da, Lsn(a1.len() as u64));
+    let a2 = group_in_epoch(5, &[0xA2; 40], da.0, 2);
+    block_on(store.append(&ctx, A, Epoch(2), da, &a2, meta(5))).expect("a2");
+    block_on(store.wait_durable(&ctx, A, Lsn(da.0 + a2.len() as u64))).expect("a2 durable");
+    let db = block_on(store.open_writer(&ctx, B, Epoch(2))).expect("b reopens");
+    let b2 = group_in_epoch(6, &[0xB2; 40], db.0, 2);
+    block_on(store.append(&ctx, B, Epoch(2), db, &b2, meta(6))).expect("b2");
+    block_on(store.wait_durable(&ctx, B, Lsn(db.0 + b2.len() as u64))).expect("b2 durable");
+
+    drop(store);
+    dev.crash(0xF00D);
+    let reopened = open_on(dev.clone());
+    let mut want_a = a1.clone();
+    want_a.extend_from_slice(&a2);
+    assert_eq!(reopened.durable_lsn(A).expect("a"), Lsn(want_a.len() as u64));
+    let back = block_on(reopened.read_log(&ctx, A, Lsn(0), 1 << 20)).expect("reads a");
+    assert_eq!(back.bytes, want_a, "the reopened writer's frame survived; the failed one did not");
+    assert_eq!(reopened.durable_lsn(B).expect("b"), Lsn((b1.len() + b2.len()) as u64));
+}
