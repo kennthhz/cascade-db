@@ -228,10 +228,17 @@ task has no timer. Errors never end a task.
   materializer's park exits on ANY wake — a wake means state moved and
   the pick at the loop's top decides — because its wake reasons (first
   chain, soft watermark, a page-neutral advance) are wider than any one
-  predicate. The scheduler's park exits on a queued scope; generation
-  bumps wake it without a queue entry and its reconcile re-checks at the
-  loop's top. Check-and-register under the waker's lock everywhere: no
-  lost wakeup.
+  predicate. A wake landing BETWEEN a decision to park and the waker's
+  registration is lost against an unregistered waker, so the park
+  RE-DERIVES the pick under the waker's lock: the decision and the
+  registration are one step (this exact window made the flake in
+  `a_paused_reader_waits_for_the_drain`). The scheduler's park exits on
+  a queued scope; generation bumps wake it without a queue entry and its
+  reconcile re-checks at the loop's top. The ready queue's pop and its
+  dedup-bit clear share one lock — a wake arriving during a pop is never
+  swallowed by the dedup check. Backoff attempt counts live OUTSIDE the
+  slot (the slot is `Running` while a step runs; reading it there would
+  reset the backoff on every retry).
 - **Stats** (§10): `ScopeStats` gained `lag_bytes`, `chain_records`,
   `chained_pages`, `paused`, `subscribed`, `last_batch_pages`,
   `last_batch_lsn`; `PageStore::bg_stats()` returns the store-wide

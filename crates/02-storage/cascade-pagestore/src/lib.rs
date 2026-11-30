@@ -441,6 +441,7 @@ struct ChainRec {
 
 /// How far one ingest call got (§3's shared record path) — both the
 /// pull path and the scheduler's push path end in one of these.
+#[derive(Debug)]
 pub(crate) enum Progress {
     /// Every record below `stop` (or the whole slice) is ingested.
     Done {
@@ -481,6 +482,12 @@ struct Snapshot {
     /// below it, it is what the doublewrite header records, and records
     /// above it stay pending in the live chains.
     covered: Lsn,
+    /// Whether any chain holds a record past `covered` (floors binding
+    /// with page records pending above them). The empty-batch branch may
+    /// then only advance the manifest to `covered`: past it the records
+    /// live only in memory, and a manifest above them would make a
+    /// crash skip them for good.
+    pending_past_cover: bool,
     batch: Vec<BatchEntry>,
 }
 
@@ -1251,9 +1258,19 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             if let Some(failed) = &s.ingest_failed {
                 return Err(failed.store_error());
             }
+            // The push path's contiguity half (the pull path passes the
+            // scope's ingested as `from`; here the comparison needs
+            // saying): a chunk that STARTS past what the scope already
+            // ingested skips records — a gap. At-or-before is the
+            // overlap case, which `ingest_records` skips. The durable
+            // bookkeeping below happens only after `check_chunk` passes:
+            // a malformed chunk must not advance `stats.durable`.
+            if chunk.start > s.ingested {
+                return Err(log_damage(scope, s.ingested));
+            }
         }
-        Self::scope_mut(&mut self.st(), scope)?.durable = Some(chunk.durable);
         self.check_chunk(scope, chunk.start, &chunk)?;
+        Self::scope_mut(&mut self.st(), scope)?.durable = Some(chunk.durable);
         if chunk.bytes.is_empty() {
             let ingested = Self::scope(&self.st(), scope)?.ingested;
             return Ok(Progress::Done { ingested });
@@ -1454,17 +1471,25 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 self.report_retention(ctx, scope).await?;
                 return Ok(FlushOutcome::Clean);
             }
-            // No page carries a pending chain, so every page's last
-            // change is on disk and no page holds a record at or above
-            // the ingested LSN: the on-disk pages are the replay of the
-            // log below it. (Page-neutral records — commits, heartbeats —
-            // advance `ingested` without chains; this is their flush.)
+            // No page carries a pending chain BELOW `covered`, so every
+            // page's last change at or below it is on disk. Past it —
+            // when floors bind — records live only in the chains, and a
+            // manifest above them would let a crash skip them for good:
+            // the manifest moves to `covered`, never to the raw
+            // ingested. With no floors binding, `covered` IS the
+            // ingested LSN (page-neutral records — commits, heartbeats —
+            // advance it without chains; this is their flush).
+            let advance_to = if snapshot.pending_past_cover {
+                snapshot.covered
+            } else {
+                snapshot.ingested
+            };
             let handle = self.dev.local();
             self.persist_manifest(
                 ctx,
                 &*handle,
                 Edit {
-                    materialized: Some((scope, snapshot.ingested)),
+                    materialized: Some((scope, advance_to)),
                     exclude: None,
                 },
             )
@@ -1476,7 +1501,7 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             }
             self.report_retention(ctx, scope).await?;
             return Ok(FlushOutcome::Advanced {
-                materialized: snapshot.ingested,
+                materialized: advance_to,
             });
         }
         if snapshot.batch.len() > self.config.dw_capacity() {
@@ -1647,7 +1672,7 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         // carry — an ingest landing after the copy must not be counted,
         // or a crash before the manifest would make recovery complete a
         // batch whose header covers records its images never carried.
-        let (copied, materialized, ingested, covered) = {
+        let (copied, materialized, ingested, covered, pending_past_cover) = {
             let st = self.st();
             let s = Self::scope(&st, scope)?;
             // R4 (§4.5 promise 5, review §17.2): a batch never folds past
@@ -1682,11 +1707,35 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 self.fail_flush(scope, sticky.clone());
                 return Err(sticky.store_error());
             }
+            // R4's ENFORCEMENT, not just its bookkeeping: the batch
+            // composes only what it COVERS. A record past `covered`
+            // (above the floor) must stay in the live chain — folding it
+            // into the image while the header records `covered` would
+            // make recovery complete the batch to `covered` and re-pull
+            // the record onto the page that already holds it
+            // (double-apply), and the manifest would advance past the
+            // floor, breaking the reader's `TooOld` promise. A record
+            // straddling `covered` stays too: a floor may land
+            // mid-record.
+            let pending_past_cover = s
+                .chains
+                .values()
+                .flatten()
+                .any(|e| e.end > covered);
             let copied: Vec<(PageKey, Vec<ChainRec>)> = keys
                 .into_iter()
-                .filter_map(|k| s.chains.get(&k).map(|c| (k, c.clone())))
+                .filter_map(|k| {
+                    s.chains.get(&k).map(|c| {
+                        let prefix: Vec<ChainRec> = c
+                            .iter()
+                            .take_while(|e| e.end <= covered)
+                            .cloned()
+                            .collect();
+                        (k, prefix)
+                    })
+                })
                 .collect();
-            (copied, s.materialized, s.ingested, covered)
+            (copied, s.materialized, s.ingested, covered, pending_past_cover)
         };
         // TEST ONLY (R1): the window this hook occupies is exactly the
         // race the same-fix ingested read closes — ingest running here is
@@ -1728,6 +1777,7 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             materialized,
             ingested,
             covered,
+            pending_past_cover,
             batch,
         })
     }
@@ -1830,6 +1880,15 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 }
                 s.dirty_count = s.chains.len();
                 s.chain_records = s.chains.values().map(|c| c.len()).sum();
+                if s.dirty_count == 0 {
+                    // The chains drained: the next chain's first record
+                    // re-stamps `head_since`. The materializer's
+                    // oldest-first ordering is about THIS generation of
+                    // chains, not the scope's first ever — a frozen stamp
+                    // would rank a scope's brand-new chains oldest
+                    // forever.
+                    s.head_since = None;
+                }
                 // The disk now holds the composed image: cache it CLEAN.
                 // A page re-chained during the batch has its base here and
                 // its fresh records in the chain — the current state.
@@ -3564,13 +3623,45 @@ mod tests {
         );
     }
 
+    /// Review: the push path refuses a chunk that STARTS past the
+    /// scope's ingested LSN — a source that skips ahead would otherwise
+    /// leave a silent gap (the pull path gets this check from its own
+    /// `from`). An unchecked chunk must not advance `stats.durable`
+    /// either: the bookkeeping happens after the checks.
+    #[test]
+    fn a_pushed_chunk_that_skips_ahead_is_damage() {
+        let r = rig(Config::default());
+        let end1 = group(&r.log, 0, 1, &[b"row-1"]);
+        let chunk = LogChunk {
+            start: Lsn(end1.0 + 100),
+            bytes: b"whatever".to_vec(),
+            end: Lsn(end1.0 + 108),
+            durable: Lsn(end1.0 + 108),
+        };
+        let e = with_ctx(|_ctx| {
+            block_on(r.store.ingest_pushed(SCOPE, chunk))
+        })
+        .expect_err("a gap is damage");
+        assert!(
+            matches!(e, StoreError::Corruption { .. }),
+            "got {e:?}"
+        );
+        assert_eq!(
+            r.store.stats(SCOPE).unwrap().durable,
+            None,
+            "an unchecked chunk advanced nothing"
+        );
+    }
+
     /// R4: a batch never folds past the scope's lowest registered read
-    /// floor. A reader registers a floor between the first and second
-    /// group; a flush runs while records past the floor are pending in
-    /// the chain. The materialized LSN stays at or below the floor (the
-    /// batch covered only the records below it), a read AT the floor
-    /// still answers byte-for-byte what the pre-flush memory answered,
-    /// and moving the floor forward lets the next batch fold the rest.
+    /// floor. A reader registers a floor after the FIRST group, and the
+    /// scope then INGESTS PAST it (records 2 and 3 pending above the
+    /// floor) before any flush runs. The flush covers only the records
+    /// below the floor: the materialized LSN stays at or below it, the
+    /// chains still hold the withheld records (the batch did not fold
+    /// them), a read AT the floor answers byte-for-byte what the
+    /// pre-flush memory answered, and moving the floor forward lets the
+    /// next batch fold the rest.
     #[test]
     fn a_batch_never_folds_past_a_read_floor() {
         let r = rig(Config::default());
@@ -3580,8 +3671,12 @@ mod tests {
         with_ctx(|ctx| {
             block_on(r.store.set_read_floor(ctx, SCOPE, ReaderId(1), end1)).expect("floor");
         });
+        // Ingest PAST the floor: the chains now hold records 2 and 3,
+        // which the floor must protect. (The pre-floor read ingests
+        // exactly to the floor, so it runs before the catch-up.)
+        let before = get(&r.store, SCOPE, page(0), end1).expect("pre-floor read");
+        with_ctx(|ctx| block_on(r.store.catch_up(ctx, SCOPE, end3))).expect("ingests past the floor");
 
-        let before = get(&r.store, SCOPE, page(0), end1).expect("pre-flush read");
         flush(&r.store, SCOPE).expect("flushes");
 
         let stats = r.store.stats(SCOPE).expect("stats");
@@ -3590,9 +3685,12 @@ mod tests {
             "materialized {:?} folded past the floor {end1:?}",
             stats.materialized
         );
-        // The page's pending records past the floor are still there: a
-        // read at the floor is answered exactly as before the flush, and
-        // a read at the ingested LSN sees the whole replay.
+        assert!(
+            stats.dirty_pages >= 1,
+            "the records above the floor are still pending"
+        );
+        // A read at the floor is answered exactly as before the flush,
+        // and a read at the ingested LSN sees the whole replay.
         let at_floor = get(&r.store, SCOPE, page(0), end1).expect("read at the floor");
         assert_eq!(at_floor.page_lsn, before.page_lsn, "the floor's version held");
         assert_eq!(at_floor.buf.as_slice(), before.buf.as_slice(), "byte-equal at the floor");
@@ -3610,7 +3708,6 @@ mod tests {
             "materialized {:?} never reached {end3:?} after the floor moved",
             stats.materialized
         );
-        let after = get(&r.store, SCOPE, page(0), end3).expect("read after the fold");
-        let _ = after;
+        let _ = get(&r.store, SCOPE, page(0), end3).expect("read after the fold");
     }
 }

@@ -226,10 +226,12 @@ pub(crate) struct BgShared {
     sched_waker: Mutex<Option<Waker>>,
     mat_waker: Mutex<Option<Waker>>,
     /// The scheduler's ready queue (§4.2): scope ids whose step waker
-    /// fired (or that a resume or a completed quantum re-queued), FIFO.
-    ready: Mutex<VecDeque<ScopeId>>,
-    /// The deduplication bit: a scope already queued is not queued again.
-    queued: Mutex<std::collections::HashSet<ScopeId>>,
+    /// fired (or that a resume or a completed quantum re-queued), FIFO,
+    /// WITH the deduplication bit under the SAME lock: popping the scope
+    /// and clearing its bit must be one atomic step, or a wake landing
+    /// between them sees the scope still queued and is swallowed — the
+    /// scope ends up in neither structure.
+    ready: Mutex<ReadyQueue>,
     /// §7.3's drain epoch: the materializer bumps it after every batch —
     /// success or failure — and drain waiters park for the next value.
     pub(crate) drain_epoch: AtomicU64,
@@ -247,6 +249,13 @@ pub(crate) struct BgShared {
     pub(crate) stats: Counters,
 }
 
+/// The ready queue and its dedup bit, atomically (§4.2).
+#[derive(Default)]
+struct ReadyQueue {
+    queued: std::collections::HashSet<ScopeId>,
+    order: VecDeque<ScopeId>,
+}
+
 fn wake_slot(m: &Mutex<Option<Waker>>) {
     let w = lock(m).take();
     if let Some(w) = w {
@@ -260,8 +269,7 @@ impl BgShared {
             shutdown: AtomicBool::new(false),
             sched_waker: Mutex::new(None),
             mat_waker: Mutex::new(None),
-            ready: Mutex::new(VecDeque::new()),
-            queued: Mutex::new(std::collections::HashSet::new()),
+            ready: Mutex::new(ReadyQueue::default()),
             drain_epoch: AtomicU64::new(0),
             drain_waiters: Mutex::new(Vec::new()),
             urgent: Mutex::new(Vec::new()),
@@ -281,25 +289,27 @@ impl BgShared {
     /// Queues a scope for the scheduler, deduplicated (§4.2): a scope
     /// already queued is not queued twice. Wakes the scheduler's park.
     pub(crate) fn queue(&self, scope: ScopeId) {
-        {
-            let mut q = lock(&self.queued);
-            if !q.insert(scope) {
-                return;
-            }
+        let mut q = lock(&self.ready);
+        if !q.queued.insert(scope) {
+            return;
         }
-        lock(&self.ready).push_back(scope);
+        q.order.push_back(scope);
+        drop(q);
         self.wake_sched();
     }
 
-    /// Takes the next queued scope, FIFO.
+    /// Takes the next queued scope, FIFO — popping and clearing the
+    /// dedup bit in ONE lock hold, so a concurrent wake in between is
+    /// never swallowed by the dedup check.
     pub(crate) fn pop_ready(&self) -> Option<ScopeId> {
-        let scope = lock(&self.ready).pop_front()?;
-        lock(&self.queued).remove(&scope);
+        let mut q = lock(&self.ready);
+        let scope = q.order.pop_front()?;
+        q.queued.remove(&scope);
         Some(scope)
     }
 
     pub(crate) fn ready_is_empty(&self) -> bool {
-        lock(&self.ready).is_empty()
+        lock(&self.ready).order.is_empty()
     }
 
     /// Marks a scope urgent materializer work (§6.1 item 1): the
@@ -325,9 +335,6 @@ impl BgShared {
         }
     }
 
-    pub(crate) fn urgent_is_nonempty(&self) -> bool {
-        !lock(&self.urgent).is_empty()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +356,11 @@ enum Slot {
     /// The materializer's drain resume re-queues the scope.
     Paused,
     /// Waiting to retry after a transient error (§4.4), until `at`.
-    Backoff { at: Instant, attempt: u32 },
+    /// The attempt COUNT lives in the scheduler's `backoff_attempts`
+    /// map: the slot is `Running` while a step runs, so an attempt read
+    /// from it would reset on every retry and the backoff would never
+    /// double.
+    Backoff { at: Instant },
     /// Ingest failed stickily, or the log scope is gone (§4.4). Holds
     /// nothing until the scope is detached (and attached again).
     Dead,
@@ -479,6 +490,7 @@ pub(crate) async fn scheduler_task<D: BlockDevice + 'static, P: RedoPlan + 'stat
     let mut subs: HashMap<ScopeId, Box<dyn LogSubscription>> = HashMap::new();
     let mut steps: HashMap<ScopeId, StepFut> = HashMap::new();
     let mut wakers: HashMap<ScopeId, Waker> = HashMap::new();
+    let mut backoff_attempts: HashMap<ScopeId, u32> = HashMap::new();
     let mut gen: u64 = 0;
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
@@ -513,6 +525,7 @@ pub(crate) async fn scheduler_task<D: BlockDevice + 'static, P: RedoPlan + 'stat
             };
             if drive(
                 &store, &shared, &rt, &cfg, scope, &mut slots, &mut subs, &mut steps, &mut wakers,
+                &mut backoff_attempts,
             )
             .await
             {
@@ -528,10 +541,13 @@ pub(crate) async fn scheduler_task<D: BlockDevice + 'static, P: RedoPlan + 'stat
         }
         // Hold ONE timer, for the earliest backoff deadline, only while
         // some scope is in backoff (§4.2, C8).
-        let next_backoff = slots.values().find_map(|slot| match slot {
-            Slot::Backoff { at, .. } => Some(*at),
+        // ONE timer, for the EARLIEST backoff deadline (§4.2, C8) —
+        // HashMap order is arbitrary, and picking the first Backoff slot
+        // would sleep past a near retry because a far one came first.
+        let next_backoff = slots.values().filter_map(|slot| match slot {
+            Slot::Backoff { at } => Some(*at),
             _ => None,
-        });
+        }).min();
         if let Some(at) = next_backoff {
             let now = rt.now();
             if at > now {
@@ -541,7 +557,7 @@ pub(crate) async fn scheduler_task<D: BlockDevice + 'static, P: RedoPlan + 'stat
             let due: Vec<ScopeId> = slots
                 .iter()
                 .filter_map(|(scope, slot)| match slot {
-                    Slot::Backoff { at, .. } if *at <= now => Some(*scope),
+                    Slot::Backoff { at } if *at <= now => Some(*scope),
                     _ => None,
                 })
                 .collect();
@@ -582,6 +598,7 @@ async fn drive<D: BlockDevice + 'static, P: RedoPlan + 'static>(
     subs: &mut HashMap<ScopeId, Box<dyn LogSubscription>>,
     steps: &mut HashMap<ScopeId, StepFut>,
     wakers: &mut HashMap<ScopeId, Waker>,
+    backoff_attempts: &mut HashMap<ScopeId, u32>,
 ) -> bool {
     if let Some(fut) = steps.get_mut(&scope) {
         let waker = wakers
@@ -593,7 +610,9 @@ async fn drive<D: BlockDevice + 'static, P: RedoPlan + 'static>(
             Poll::Ready((scope, sub, outcome)) => {
                 steps.remove(&scope);
                 wakers.remove(&scope);
-                handle_outcome(store, shared, rt, cfg, scope, sub, outcome, slots, subs);
+                handle_outcome(
+                    store, shared, rt, cfg, scope, sub, outcome, slots, subs, backoff_attempts,
+                );
                 true
             }
             Poll::Pending => {
@@ -615,7 +634,7 @@ async fn drive<D: BlockDevice + 'static, P: RedoPlan + 'static>(
                 start_step(store, shared, scope, slots, subs, steps, wakers);
                 true
             }
-            Some(Slot::Backoff { at, .. }) if at <= rt.now() => {
+            Some(Slot::Backoff { at }) if at <= rt.now() => {
                 start_step(store, shared, scope, slots, subs, steps, wakers);
                 true
             }
@@ -698,6 +717,7 @@ fn handle_outcome<D: BlockDevice + 'static, P: RedoPlan + 'static>(
     outcome: StepOutcome,
     slots: &mut HashMap<ScopeId, Slot>,
     subs: &mut HashMap<ScopeId, Box<dyn LogSubscription>>,
+    backoff_attempts: &mut HashMap<ScopeId, u32>,
 ) {
     if let Some(sub) = sub {
         subs.insert(scope, sub);
@@ -711,13 +731,16 @@ fn handle_outcome<D: BlockDevice + 'static, P: RedoPlan + 'static>(
     match outcome {
         StepOutcome::Continue => {
             // One chunk was the quantum: the scope goes to the BACK of
-            // the queue (D4's deficit round robin).
+            // the queue (D4's deficit round robin). The step did real
+            // work: its backoff history, if any, is over.
+            backoff_attempts.remove(&scope);
             set_subscribed(true);
             shared.queue(scope);
         }
         StepOutcome::Resync => {
             // No subscription stored: the next start resubscribes from
             // `ingested` (§3's overlap rule).
+            backoff_attempts.remove(&scope);
             set_subscribed(false);
             shared.queue(scope);
         }
@@ -725,37 +748,38 @@ fn handle_outcome<D: BlockDevice + 'static, P: RedoPlan + 'static>(
             // `pause_scope` already marked the scope urgent and the state
             // paused; the materializer drains it, and its resume
             // re-queues the scope (§7.3). D5: the subscription is gone.
+            // The scope did real work: its backoff history is over.
+            backoff_attempts.remove(&scope);
             set_subscribed(false);
             slots.insert(scope, Slot::Paused);
         }
         StepOutcome::Retry => {
             set_subscribed(false);
-            let attempt = match slots.get(&scope) {
-                Some(Slot::Backoff { attempt, .. }) => attempt.saturating_add(1),
-                _ => 0,
-            };
+            // The attempt count survives across steps (the slot is
+            // Running while a step runs — reading it there would reset
+            // the backoff on every retry).
+            let attempt = backoff_attempts
+                .get(&scope)
+                .copied()
+                .unwrap_or(0);
             // 10 ms doubling to the ceiling (§4.4).
             let delay = cfg
                 .retry_min
                 .checked_mul(1u32 << attempt.min(16))
                 .unwrap_or(cfg.retry_max)
                 .min(cfg.retry_max);
+            backoff_attempts.insert(scope, attempt.saturating_add(1));
             cascade_telemetry::log(
                 cascade_telemetry::Level::Warn,
                 "pagestore_ingest_backoff",
                 &[],
             );
-            slots.insert(
-                scope,
-                Slot::Backoff {
-                    at: rt.now() + delay,
-                    attempt,
-                },
-            );
+            slots.insert(scope, Slot::Backoff { at: rt.now() + delay });
         }
         StepOutcome::Dead => {
             // The sticky ingest failure is already in the scope state
             // (readers see the same error; §4.4, invariant 6).
+            backoff_attempts.remove(&scope);
             set_subscribed(false);
             slots.insert(scope, Slot::Dead);
         }
@@ -823,7 +847,7 @@ fn reconcile<D: BlockDevice + 'static, P: RedoPlan + 'static>(
 /// while some scope could need one (§6.1, C8). Errors never end the
 /// task (§8.3).
 pub(crate) async fn materializer_task<D: BlockDevice + 'static, P: RedoPlan + 'static>(
-    store: Weak<PageStore<D, P>>,
+    weak: Weak<PageStore<D, P>>,
     shared: Arc<BgShared>,
     rt: Arc<dyn Rt>,
     cfg: BgConfig,
@@ -836,7 +860,7 @@ pub(crate) async fn materializer_task<D: BlockDevice + 'static, P: RedoPlan + 's
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
-        let Some(store) = store.upgrade() else {
+        let Some(store) = weak.upgrade() else {
             break; // the store is gone; so is this task (§8.2)
         };
         let scope_pick = store.pick_materialize(&shared);
@@ -850,22 +874,32 @@ pub(crate) async fn materializer_task<D: BlockDevice + 'static, P: RedoPlan + 's
             match wait {
                 Some(dur) => rt.sleep(dur).await,
                 None => {
-                    // Park with no timer (C8). The check-and-register is
-                    // one step under the waker's lock — the lost-wakeup
-                    // barrier. ANY wake re-examines the world: a wake
-                    // means state moved (a chain appeared, a scope went
-                    // soft-full, a page-neutral record landed), and the
-                    // pick at the loop's top is what decides — not this
-                    // park's own idea of work.
+                    // Park with no timer (C8). The decision to park and
+                    // the registration are ONE step under the waker's
+                    // lock: the pick above ran on a state read that a
+                    // concurrent core may invalidate the instant it
+                    // drops, and a wake landing before the waker is
+                    // registered is lost against nothing. So the park
+                    // RE-DERIVES the pick under the waker's lock — the
+                    // same check-and-register law the drain wait and the
+                    // scheduler's park follow. ANY wake re-examines the
+                    // world: a wake means state moved, and the pick at
+                    // the loop's top decides — not this park's own idea
+                    // of work.
                     let mut registered = false;
                     std::future::poll_fn(|cx| {
                         if registered {
                             return Poll::Ready(());
                         }
                         let mut w = lock(&shared.mat_waker);
-                        if shared.shutdown.load(Ordering::Acquire)
-                            || shared.urgent_is_nonempty()
-                        {
+                        if shared.shutdown.load(Ordering::Acquire) {
+                            return Poll::Ready(());
+                        }
+                        let work = weak
+                            .upgrade()
+                            .map(|store| store.pick_materialize(&shared).is_some())
+                            .unwrap_or(true); // the store is gone: wake and wind down
+                        if work {
                             return Poll::Ready(());
                         }
                         *w = Some(cx.waker().clone());
