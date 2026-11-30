@@ -804,7 +804,6 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             }
             if Self::scope(&self.st(), scope)?.ingested >= up_to {
                 // The chunk's end — same last-chance bound check.
-                eprintln!("DEBUG enforce at exit2 ingested={:?}", Self::scope(&self.st(), scope)?.ingested);
                 self.enforce_chain_bound(ctx, scope).await?;
                 return Ok(());
             }
@@ -948,7 +947,12 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 .first()
                 .map_or(true, |e| e.start >= base.as_ref().map_or(Lsn(0), |b| b.page_lsn));
             if !consistent {
-                continue; // a publish raced the split read: retry
+                // A publish raced the split read: retry. One cooperative
+                // yield first, as `routing_cursor`'s retry does — the
+                // publishing task re-queues this one when it releases the
+                // lock, and a bare spin would burn the executor.
+                YieldNow { yielded: false }.await;
+                continue;
             }
             let mut composed = base.unwrap_or_else(PageData::zero);
             if composed.page_lsn > at_lsn {
@@ -1217,11 +1221,13 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         // fold, and mis-routed the record onto the next page.
         let _home = self.home_gate.lock().await;
         self.install_locked(ctx, handle, scope, batch, false).await?;
-        // TEST ONLY (R2): after the install, still INSIDE the gate hold —
-        // the trim and the base-cache update have landed, so a route run
-        // from here sees the consistent post-publish state without
-        // touching the gate. On the pre-fix order the same hook position
-        // sat outside the hold and observed the race.
+        // TEST ONLY (R2): after the install, still INSIDE the gate hold
+        // and BEFORE the trim — the publish is exactly halfway. A route
+        // run while this hook is in flight must wait on this gate to see
+        // the post-publish state; that wait is what the R2 regression
+        // test holds open from another thread. On the pre-fix order the
+        // same hook position sat outside the hold, and the halfway state
+        // (slots advanced, chain untrimmed) was live for any reader.
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(hook) = self
             .post_install_hook
@@ -1275,7 +1281,12 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             // once, not at the next append.
             evict(s, self.config.cache_pages, None);
         }
-        // MUTATION RUN
+        // The publish is complete — on-disk state and cached base are
+        // visible together, and the gate's job is done. Release it before
+        // the manifest and doublewrite-clear I/O: a concurrent route or
+        // read waiting on the gate must not also wait for this flush's
+        // bookkeeping (R2's fix holds the gate only across the publish).
+        drop(_home);
         // §6.3: materialized_lsn is the lowest LSN that still has an
         // unwritten record in any chain — the minimum of what this batch
         // materialized through, and the ingested LSN when nothing pends.

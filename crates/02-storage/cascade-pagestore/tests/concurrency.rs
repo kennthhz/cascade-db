@@ -507,45 +507,89 @@ fn two_scopes_under_threads_stay_separate() {
 }
 
 /// R2: a record ingested while a flush is mid-publish must route by the
-/// post-publish state, not by the pre-publish one. The hook fires after
-/// the batch's install and before its chain trim/base-cache update — the
-/// exact publish window. On the broken order (install had released the
-/// home gate with `slots` advanced and the chain untrimmed) the hook's
-/// record read the ADVANCED slots + the UNTRIMMED chain, double-counted
-/// the fill, and landed on the NEXT page; on the fixed order (the whole
-/// publish inside the gate hold) it lands where the reference replay
-/// puts it. `cache_pages: 0` keeps every base off the cache, which is
-/// what made the window observable.
+/// post-publish state, not by the halfway one. The geometry is
+/// hand-built and exact, all on segment 1: g1's two 3000-byte rows fill
+/// page (1,0); g2's row opens a FRESH page (1,1) — the batch's last
+/// page, absent from the zero-sized cache, so its base can only come
+/// from disk; the hook's g3 row (3000 bytes too) fits page (1,1) in the
+/// reference replay. The hook fires after the install and before the
+/// trim — halfway through the publish — and only SIGNALS a second
+/// thread, then sleeps to hold the window open. That thread pushes g3
+/// and catches up, so its ROUTE runs mid-window and must read page
+/// (1,1)'s base through the home gate. On the broken order (the gate
+/// released between install and trim, the cursor's consistency
+/// predicate off) the route paired the fresh disk image with the
+/// untrimmed chain, double-counted c3's fill, and spilled g3 onto page
+/// (1,2) — a page the reference never has; verify and verify_unwritten
+/// both fail. On the fixed order the route blocks on the gate until the
+/// publish completes and g3 lands on page (1,1) slot 1. The sleep can
+/// only make the broken order pass falsely (a late router seeing the
+/// finished publish), never the fixed order fail.
 #[test]
 fn a_record_ingested_mid_publish_routes_by_the_new_base() {
     let dev = Arc::new(MemBlockDevice::new());
-    let node = boot(dev.clone(), squeezed(0, 64));
+    let node = boot(dev.clone(), no_backpressure(0));
     create_scope(&node, SCOPE);
     let mut wl = Workload::new(0x52D2);
-    for _ in 0..3 {
-        wl.push_random(&node, SCOPE).expect("appends");
-    }
+    let big = || vec![b'b'; 3000];
+    // g1: two 3026-byte cells fill page (1,0).
+    wl.push(
+        &node,
+        SCOPE,
+        &[
+            Row { segment: SegmentId(1), payload: big() },
+            Row { segment: SegmentId(1), payload: big() },
+        ],
+    )
+    .expect("appends");
+    // g2: a third cell does not fit — page (1,1) opens fresh.
+    wl.push(&node, SCOPE, &[Row { segment: SegmentId(1), payload: big() }])
+        .expect("appends");
     catch_up(&node, SCOPE, wl.reference.end).expect("ingests");
 
-    // The flush's batch: page 0 [g1, g2], page 1 [g3] — page (1,1) is
-    // fresh, so its base is absent from the zero-sized cache and its
-    // route reads from disk.
+    // The flush's batch: page (1,0) [c1, c2], page (1,1) [c3] — its last
+    // page is fresh, uncached, and has room for g3 in the replay.
     let wl = Arc::new(Mutex::new(wl));
-    node.pages.set_post_install_hook(Some(Box::new({
+    let in_window = Arc::new(AtomicBool::new(false));
+    let router = {
         let node = node.clone();
         let wl = Arc::clone(&wl);
+        let in_window = Arc::clone(&in_window);
+        std::thread::spawn(move || {
+            while !in_window.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Mid-window: append g3 and ingest it — this route is the
+            // reader the halfway publish must not lie to.
+            let end = {
+                let mut wl = wl.lock().expect("router wl");
+                wl.push(
+                    &node,
+                    SCOPE,
+                    &[Row { segment: SegmentId(1), payload: big() }],
+                )
+                .expect("the router appends");
+                wl.reference.end
+            };
+            catch_up(&node, SCOPE, end).expect("the router ingests");
+        })
+    };
+    // The hook holds the window open from inside the flush: signal the
+    // router, then sleep past its whole push + route. It touches no
+    // store state, so it cannot deadlock in either order.
+    node.pages.set_post_install_hook(Some(Box::new({
+        let in_window = Arc::clone(&in_window);
         move || {
-            let mut wl = wl.lock().expect("hook wl");
-            wl.push_random(&node, SCOPE).expect("the hook appends");
-            catch_up(&node, SCOPE, wl.reference.end).expect("the hook ingests");
+            in_window.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
         }
     })));
     flush(&node, SCOPE).expect("flushes");
-    node.pages.set_post_install_hook(None);
+    router.join().expect("the router thread ends");
 
-    // The hook record sits where the reference replay put it — on the
-    // same page as the third group, NOT spilled onto a phantom page 2 —
-    // and the whole store matches the replay (the differential law).
+    // g3 sits where the reference replay put it — page (1,1) slot 1,
+    // not spilled onto a phantom page (1,2) — and the whole store
+    // matches the replay (the differential law).
     let wl = Arc::into_inner(wl).expect("wl").into_inner().expect("wl");
     verify(&node, SCOPE, &wl.reference, wl.reference.end);
     verify_unwritten(&node, SCOPE, &wl.reference);
