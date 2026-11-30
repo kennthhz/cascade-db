@@ -434,7 +434,7 @@ Acceptance is the brief's: all existing suites unchanged (they run inline mode),
 
 Each step leaves the workspace green.
 
-0. **Prerequisite fixes on today's code**, each with its failing test first: R1 (capture `L` in the copy's hold, refuse truncation), R2 (publish inside the home gate, predicate in `routing_cursor`), R4 (cap `L` at the lowest read floor). These are bugs in the existing `flush` path that only concurrency exposes, so they land before anything runs concurrently by design.
+0. **Prerequisite fixes on today's code** *(R1, R2 and R3 landed on `main` in `ed5ea5a`, `027a84d`, `e35af79` and `1152d0c`, each with a regression test proven by mutation; R4 is still open)*, each with its failing test first: R1 (capture `L` in the copy's hold, refuse truncation), R2 (publish inside the home gate, predicate in `routing_cursor`), R4 (cap `L` at the lowest read floor). These are bugs in the existing `flush` path that only concurrency exposes, so they land before anything runs concurrently by design.
 1. **Extract `ingest_records` and `check_chunk`** from `ingest`; the pull path calls them. No behavior change; all suites pass.
 2. **Batch function over chains**: snapshot, fold, recompute `materialized`, drain epoch bump. `flush` and inline mode call it. No behavior change visible to the suites.
 3. **`BgShared`, `start`, `Drop`, the materializer task** (Sections 6, 8). FR-4 and FR-6 tests.
@@ -469,6 +469,8 @@ Each step leaves the workspace green.
 The review was done against `main` at `ada0808`, looking for (a) correctness under concurrent load and (b) disagreement with storage-layer-design.md and the architecture. The pattern behind most findings is the same: the background materializer runs concurrently with ingest *by design*. Today a flush runs either inline under the ingest gate or from the housekeeper, so ingest and flush of one scope rarely overlap, and the existing flush path has holes that only that overlap exposes.
 
 ### 18.1. Correctness
+
+**Status (2026-11-30):** R1, R2 and R3 are fixed on `main` (`1152d0c`), as is R5 (the `get_page` retry yields). R4 is still open.
 
 | # | Severity | Finding | Fix (in this design) |
 |---|---|---|---|
