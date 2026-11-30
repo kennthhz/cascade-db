@@ -1,9 +1,9 @@
 # Page Store Background Ingest and Background Materializer
 
-**Status:** Draft v0.1 for review, 2026-11-29.
+**Status:** Draft v0.2 for review, 2026-11-30. v0.2 applies the adversarial review against `main` at `ada0808` (Section 18): three correctness holes in the existing flush path that a background materializer turns from rare into routine, three load limits, and three corrections to v0.1's own claims.
 **Implements:** storage-layer-design.md §6.1 to §6.3 and §6.6 (pagestore slice 2, the remainder after the redo-chains restructure).
 **Brief:** Kenneth's work-item handoff of 2026-11-29 ("page store background ingest + background materializer"), referred to below as *the brief*. Its constraint names (C1 to C8) and requirement names (FR-1 to FR-8) are kept.
-**Code baseline.** `main` at `d5d9874` still has the slice-1 store (eager apply, no chains) and a log store without its flusher task, `pending.rs` or `tests/flusher.rs`. The redo-chains restructure (`38bed81`), its review fix (`1eb3c6a`), `enforce_chain_bound`, `max_chain_records`, `routing_cursor`, `RedoPlan::route`/`apply_to_image` and the log store's `start_flusher`/`PumpRt` exist only on Kenneth's machine. This document takes their shape from the brief. Where it depends on a detail of that code it says so, and Section 12 lists what to check against it before implementation starts.
+**Code baseline.** `main` at `ada0808` (2026-11-30): redo chains (`41c3b11`), the review fixes (`ada0808`), the log store's flusher task (`98c985b`) and waiter protocol (`2e23b22`). v0.1 was written against `d5d9874`, before those were pushed, and took their shape from the brief; v0.2 checks every claim against the code.
 
 ---
 
@@ -19,6 +19,9 @@
 | D6 | Batch selection (FR-4, open point 4) | **One scope per batch** (the doublewrite header has one `scope` field, and its format is out of scope). **Each batch is the scope's whole chained set as of one snapshot**, which always fits because the page bound stays within one doublewrite capacity. Oldest-first decides *which scope* goes next, not which pages. Partial (oldest-K-pages) batches are deferred; see Section 6.4. |
 | D7 | Task lifecycle (FR-6) | Two tasks, each holding a `Weak<PageStore>` and **never holding a strong handle while parked**. `PageStore`'s `Drop` sets a shutdown flag and wakes both tasks, because an idle task has no timer that would otherwise notice. Errors never end a task. |
 | D8 | Recovery (FR-7) | Unchanged. `open` recovers. `start` is called after `open`, so the scheduler's first reconcile subscribes from the recovered LSN. |
+| D9 | Prerequisite fixes (v0.2) | Before background mode is turned on: **R1** the batch's LSN is captured in the same lock hold as the chain copy; **R2** the publish (chain trim + cache install) happens inside the home-gate hold; **R4** a batch never folds past the scope's lowest read floor. See Section 18. |
+| D10 | Spurious `TooOld` for leader misses (v0.2) | **Kenneth to decide** (Section 18, R3). Recommended: the buffer pool retries a `TooOld` miss once at a freshly read durable LSN. |
+| D11 | Scheduler sharding (v0.2) | One scheduler **per chosen core**, scopes assigned by hash. Still a shared scheduler, not a task per scope (§6.2). v1 may start with one shard; the assignment function exists from the start (Section 18, L3). |
 
 ---
 
@@ -219,11 +222,11 @@ LSNs are per scope and cannot be compared across scopes, which is why "oldest" a
 This is today's `flush` with the snapshot taken over chains instead of dirty pages, and stays one protocol shared with the explicit `flush` (the housekeeper's and tests' entry point):
 
 1. Take the **flush gate** (C4: the materializer never takes an ingest gate, so a reader or step holding one can never wait on the materializer while the materializer waits on it).
-2. **Snapshot, one state-lock hold, at a record boundary** (C1): `L = ingested`; for every page with a chain, the base image (cache, or the page's disk copy is loaded first, see below) and the chain records ending at or below `L`. Records at or after `L` stay in their chains.
-   - A base not in the cache must be read from disk before composing. That read happens **before** the snapshot's lock hold, under the home gate, as a "prefetch bases for chained pages" step. The snapshot then re-checks C3's predicate (`chain[0].start >= base.page_lsn`) for each page in the same hold and retries the prefetch for a page whose base changed. This keeps C3's single-hold rule: no split read of base and chain.
+2. **Snapshot, one state-lock hold, at a record boundary** (C1): `L = min(ingested, lowest read floor)` (R4); for every page with a chain, a copy of the chain records ending at or below `L`. Records past `L` stay pending. **`L` is captured in this same hold and is what the doublewrite header records** (R1). Today's `snapshot` reads `ingested` in a later lock hold, after composing, so with ingest running concurrently on another core the header names an LSN whose records are not all in the batch, and recovery's completion of that batch would skip them for good.
+   - Bases need no re-check. Only the flush-gate holder publishes, so a chained page's base cannot change while the gate is held. A base that is not cached (`evict` keeps chained pages' bases, so this is rare) is loaded from disk, and the disk copy equals what publish last cached. (v0.1 proposed a prefetch and a C3 re-check here; the flush gate makes it unnecessary.)
 3. Compose each page (`RedoPlan::apply_to_image` over its chain slice, S17 skips included) outside the lock.
-4. `write_batch`, unchanged: doublewrite, sync, home images and records, sync.
-5. **Publish (fold), one state-lock hold:** for each batch page, set the cached base to the composed image with its page LSN, and remove the chain records the batch carried (those ending at or below `L`). Pages that gained records after the snapshot keep those as their new, shorter chain. Update `chain_records`, `chained_pages` and `head_since`.
+4. `write_batch`: doublewrite, sync, home images and records, sync.
+5. **Publish (fold), one state-lock hold taken *inside the home-gate hold*, before `install` releases the gate** (R2): for each batch page, set the cached base to the composed image with its page LSN, and remove the chain records the batch carried (`retain(c.start >= materialized_through)`, as today). Pages that gained records after the snapshot keep those as their new, shorter chain. Update `chain_records`, `chained_pages` and `head_since`. Today the trim runs after `install` has released the home gate. A routing cursor or reader that loads the just-installed image from disk in that window sees the new base with the untrimmed chain. `get_page` retries on its consistency predicate, but `routing_cursor` returns that pair as it is, counts the folded records' fill twice and mis-routes. Publishing under the home gate closes the window, because every disk load takes that gate. `routing_cursor` also gains `get_page`'s predicate as a second line of defense.
 6. **Recompute** `materialized = min(lowest remaining chain start, ingested)`, read in one hold. Records in `[L, materialized)` changed no page, or they would have a chain.
 7. `persist_manifest` with that value (unchanged: write, sync, rename, sync namespace).
 8. `report_retention` (unchanged; only after 7, C5).
@@ -232,9 +235,9 @@ This is today's `flush` with the snapshot taken over chains instead of dirty pag
 
 The fold (step 5) happens after the home sync and before the manifest, as `write_batch` marks pages clean today. That is what frees chain memory early. The pause is woken at step 10, after the manifest, so a waiter that wakes and finds a sticky flush failure sees a final answer.
 
-**Why whole-scope batches (D6).** §6.3 defines `materialized` as "the lowest LSN that still has an unwritten record in any chain". A batch of only the oldest K pages would leave pages on disk *ahead* of the manifest's materialized LSN. CONTEXT.md's first invariant says on-disk pages are *exactly* the replay below the materialized LSN, because a heap insert names a segment and is routed by the segment's open page: an open page on disk that is ahead of the manifest makes recovery route the replayed record to the next page, so it lands twice. The chains branch's `routing_cursor` (C3) may already make routing robust to this, since it reads "the base from cache or disk, an evicted materialized page must count its on-disk fill", but that is not in the code this document can see.
+**Why whole-scope batches (D6).** §6.3 defines `materialized` as "the lowest LSN that still has an unwritten record in any chain". A batch of only the oldest K pages would leave pages on disk *ahead* of the manifest's materialized LSN. CONTEXT.md's first invariant says on-disk pages are *exactly* the replay below the materialized LSN, because a heap insert names a segment and is routed by the segment's open page: an open page on disk that is ahead of the manifest makes recovery route the replayed record to the next page, so it lands twice. `routing_cursor` on `main` does not make routing robust to this: it reads the open page's on-disk fill and adds the pending fill, and after a restart the chains are empty while the disk page already holds the replayed records.
 
-So v1 takes the whole chained set of the scope as of one snapshot. It always fits: the page bound (`max_dirty_pages`, the number of pages with chains) stays within one doublewrite capacity, which `Config::validate` already enforces. The snapshot-exceeds-capacity refusal stays as the broken-invariant guard. With whole-scope batches, "oldest first" orders scopes, and within a scope every chain goes.
+So v1 takes the whole chained set of the scope as of one snapshot. It always fits: the bound check runs before each record is routed, so the number of chained pages never exceeds `max_dirty_pages`, which `Config::validate` keeps within one doublewrite capacity. Today's `snapshot` sorts oldest first and then **silently truncates** to `dw_capacity()`. Under R1 a truncated batch would again record an `L` whose records are not all in it, so the truncation becomes a **refusal** (the existing "snapshot exceeds the doublewrite capacity" sticky error). With whole-scope batches, "oldest first" orders scopes, and within a scope every chain goes.
 
 ### 6.4. Partial batches, deferred
 
@@ -376,13 +379,14 @@ All are starting values to tune by benchmark. Validation: `0 < soft_fraction <= 
 
 ## 12. Dependencies to check before implementation
 
-These are facts about code this document could not see, or log-store behavior that the page store now leans on.
+These are log-store and page-store behaviors the design leans on, checked against `ada0808`.
 
-1. **Subscriptions must wait passively.** On `main`, `StoreSubscription::next` calls `flush_until(scope, pos)` when it reaches the durable LSN ("waiting triggers a flush"). With the page store subscribed to every scope, a write-heavy scope's subscription sits at the tail and would force a log flush every time it catches up, which defeats the group-commit window and §5.4's rule that scopes with waiting commits go first. Now that the log store has a flusher task (on Kenneth's machine), the subscription should park on durable advances without urging a flush. **If the branch still calls `flush_until`, change that in the log store first.**
+1. **Subscriptions already wait passively** (v0.1 got this wrong). `StoreSubscription::next` calls `flush_until(scope, pos)` only when `pos` equals the durable LSN, and `flush_until` returns at once when `durable >= lsn`. So it never flushes, and the subscription parks on the waiter list. No log-store change is needed. A clean-up that removes the dead call would make this explicit.
 2. **One waker per park.** On `main`, each `Pending` poll of `next()` pushes a waker. The scheduler polls only on wake (Section 4.2), so this is safe, but a test should pin that an idle scope's waiter list does not grow across scheduler wakes.
 3. **Chunk size.** The log store's subscription serves 1 MiB chunks, hard-coded. The quantum (D4) is one chunk, so this is the fairness unit. Making it the subscriber's choice (a `max_bytes` on `subscribe`) is a later, optional contract change.
-4. **Per-record commit point** (Section 3): chain pushes and the `ingested` advance in one state-lock hold. Check on the chains branch.
-5. **`routing_cursor` and disk-ahead pages** (Section 6.3): needed only for the deferred partial batches.
+4. **Per-record commit point** (Section 3): chain pushes and the `ingested` advance in one state-lock hold. Confirmed in `ingest` on `main`.
+5. **`routing_cursor` and disk-ahead pages** (Section 6.3): not robust today. Only the deferred partial batches would need it.
+7. **The log store's recent-log cache is 16 MiB store-wide** (`DEFAULT_CACHE_CAP`). A page store lagging further than that reads the log from disk on the scheduler's core. This is expected under lag, and it is why lag is a reported metric (FR-8).
 6. **The `Rt` fake.** The tests use the log store's `PumpRt` pattern. If it lives in `cascade-logstore/tests/`, copy the ~100 lines into `cascade-pagestore/tests/common/` (or lift it into `cascade-rt-api` behind a `fake` feature, which is the better home once two crates use it).
 
 ---
@@ -391,9 +395,9 @@ These are facts about code this document could not see, or log-store behavior th
 
 | | How this design keeps it |
 |---|---|
-| **C1** exact replay below materialized | Whole-scope batch from one snapshot at a record boundary; manifest after home sync; `materialized` recomputed in one hold after the fold (Section 6.3). |
-| **C2** commit independence | Only `LogSource` is used; nothing on the commit path changes. Dependency 1 removes the one place where the page store's subscription could have pushed on the log flusher. |
-| **C3** single-hold base + chain | Snapshot re-checks the predicate in its one hold after prefetching bases; the fold replaces base and trims the chain in one hold; reads are unchanged. |
+| **C1** exact replay below materialized | Whole-scope batch (truncation refused) from one snapshot whose `L` is captured in the copy's hold (R1); manifest after home sync; `materialized` recomputed in one hold after the fold (Section 6.3). |
+| **C2** commit independence | Only `LogSource` is used; nothing on the commit path changes. The subscription parks without flushing (Section 12, item 1). |
+| **C3** single-hold base + chain | Bases are stable under the flush gate; the fold replaces base and trims the chain in one hold, inside the home gate (R2), so no disk load can pair a new base with an untrimmed chain; `routing_cursor` gains the predicate too. |
 | **C4** gate order | Steps and readers: ingest gate only, released before any pause. Materializer: flush then home, never ingest. Admin: all three in order. State lock never across an await. |
 | **C5** promise 5 order | Unchanged batch function: home sync → manifest → `set_retained_from`. |
 | **C6** S17 idempotence | Overlap rule skips already-ingested records; composing skips records the base carries; recovery resubscribes from `ingested = materialized`. |
@@ -417,6 +421,10 @@ All new tests run on a manual-clock `Rt` (`PumpRt`: spawned futures are collecte
 | FR-7 | The existing crash matrix passes unchanged. New: crash after the fold and before the manifest; reopen, start, pump: pages equal the replay. New: crash while running with background tasks at random cuts (extend the 240-seed soak to start the tasks). |
 | FR-8 | Stats reflect lag, pause, subscription and last batch at each step of the FR-4 and FR-5 tests. |
 | Dep 2 | Idle scope's log-store waiter count stays at one across 100 scheduler wakes caused by another scope. |
+| R1 | Without background tasks, on today's code (so the test fails first): a `flush` whose snapshot awaits a disk load while a concurrent `catch_up` ingests more records; crash after the doublewrite sync; reopen; the replay check finds the records ingested during the await. |
+| R2 | A hook in `install` that holds the task between the home-gate release and the trim, while a routing cursor on another task loads the just-installed open page: the routed page must equal the reference replay. Fails on today's code. |
+| R3 | A buffer-pool miss that reads durable `D`, then the scheduler ingests past `D` and the materializer folds the page, then the miss calls `get_page(D)`. With the chosen fix the miss succeeds. |
+| R4 | A reader registers floor `F`; records past `F` arrive; a batch runs: the page's base stays at or below `F`, and a read at `F` succeeds. |
 
 Acceptance is the brief's: all existing suites unchanged (they run inline mode), new tests per FR, workspace gate and clippy clean, and `AI/CONTEXT.md` plus storage-layer-design.md §6.3's slice note updated to describe slice 2.
 
@@ -426,10 +434,11 @@ Acceptance is the brief's: all existing suites unchanged (they run inline mode),
 
 Each step leaves the workspace green.
 
+0. **Prerequisite fixes on today's code**, each with its failing test first: R1 (capture `L` in the copy's hold, refuse truncation), R2 (publish inside the home gate, predicate in `routing_cursor`), R4 (cap `L` at the lowest read floor). These are bugs in the existing `flush` path that only concurrency exposes, so they land before anything runs concurrently by design.
 1. **Extract `ingest_records` and `check_chunk`** from `ingest`; the pull path calls them. No behavior change; all suites pass.
-2. **Batch function over chains**: snapshot with base prefetch and the C3 re-check, fold, recompute `materialized`, drain epoch bump. `flush` and inline mode call it. No behavior change visible to the suites.
+2. **Batch function over chains**: snapshot, fold, recompute `materialized`, drain epoch bump. `flush` and inline mode call it. No behavior change visible to the suites.
 3. **`BgShared`, `start`, `Drop`, the materializer task** (Sections 6, 8). FR-4 and FR-6 tests.
-4. **The scheduler task**: slots, step futures, ready queue, reconcile, error table (Section 4). FR-1, FR-2, FR-3 tests. Requires dependency 1 to be settled.
+4. **The scheduler task**: slots, step futures, ready queue, reconcile, error table, shard assignment (Section 4, D11). FR-1, FR-2, FR-3 tests.
 5. **Pause mode**: hysteresis, admission, waiter protocol, reader and scheduler responses (Section 7). FR-5 tests.
 6. **Stats** (Section 10) and the docs update.
 
@@ -440,7 +449,7 @@ Each step leaves the workspace green.
 - **A task per scope.** Simplest code, but §6.2 rejects it and it breaks C8: every attached scope would hold a task.
 - **Polling every scope's `next()` once per pass** (the brief's sketch). Correct, but every idle scope costs a poll per pass, and on today's log store every poll of a parked subscription adds a waker to its waiter list. Poll-on-wake gives the same fairness for zero idle cost.
 - **Subscriptions in `StoreState`.** Not expressible: `!Send` inside a `Send + Sync` object, and the pending future borrows the subscription.
-- **Carrying a paused chunk's remainder.** Up to one chunk (1 MiB) of memory per paused scope, for nothing: the log store's recent-log cache serves the resubscribe.
+- **Carrying a paused chunk's remainder.** Up to one chunk (1 MiB) of memory per paused scope. Dropping it costs at most re-reading that one chunk on resume, which may come from disk because the log store's recent-log cache is only 16 MiB store-wide (v0.1 claimed the cache would always serve it). One chunk per pause is cheap next to a batch.
 - **Inline flush in background mode.** Makes the scheduler stall every scope during one scope's flush, and puts write I/O back on readers' reactors.
 - **Mixed-scope batches.** Fewer syncs under many lightly written scopes, but needs a doublewrite format change, which is out of scope. The manifest already holds every scope in one block, so a later step can coalesce *advance-only* manifest moves of many scopes into one write without any format change.
 
@@ -448,6 +457,47 @@ Each step leaves the workspace green.
 
 ## 17. Questions for Kenneth
 
-1. **D6 (whole-scope batches).** Is the chains branch's routing already robust to a home page ahead of the manifest? If yes, partial oldest-K batches can come in now instead of later.
-2. **Dependency 1.** Does the branch's `StoreSubscription::next` still call `flush_until`? If so, the change to park passively belongs in the log store before step 4.
+1. **R3 (spurious `TooOld` on leader misses).** Pick one: (a) the buffer pool retries a `TooOld` miss once at a freshly read durable LSN (recommended: no contract change, and the retry always succeeds unless another fold races it); (b) a leader read mode on `get_page` that means "the newest version, at least `at_lsn`"; (c) the materializer never folds a page past the durable LSN as last read by any reader. Option (c) cannot close the race, because the pool reads the durable LSN before the page store hears about the read.
+2. **L2 (sync amplification).** Accept per-scope batches for the single server and measure, or plan a doublewrite format v2 with multi-scope batches before the multi-tenant managed service?
 3. **Pause latency.** Is "at most two batches, a few to tens of milliseconds" acceptable for a leader's miss at a recent LSN, or should the default bounds be smaller so that one batch is cheaper?
+4. **R4 (read floors).** Confirm that a batch must not fold past the lowest registered read floor. `set_read_floor` is recorded today but not honored, which is harmless only while nobody folds concurrently with a reader that registered one.
+
+---
+
+## 18. Adversarial review (v0.2)
+
+The review was done against `main` at `ada0808`, looking for (a) correctness under concurrent load and (b) disagreement with storage-layer-design.md and the architecture. The pattern behind most findings is the same: the background materializer runs concurrently with ingest *by design*. Today a flush runs either inline under the ingest gate or from the housekeeper, so ingest and flush of one scope rarely overlap, and the existing flush path has holes that only that overlap exposes.
+
+### 18.1. Correctness
+
+| # | Severity | Finding | Fix (in this design) |
+|---|---|---|---|
+| **R1** | Data loss after a crash | `snapshot` copies the chains in one lock hold, releases the lock, composes every page (awaiting a disk load for any uncached base), and only then reads `ingested` in a later hold. That value is what `write_batch` puts in the doublewrite header. Ingest on another core can run at any point between the two holds, even with no await, and the records it adds sit in live chains, not in the batch. A crash after the doublewrite sync and before the manifest makes recovery complete the batch and set `materialized = ingested = header LSN` (`recover`, step 2). Those records are never replayed. The same happens if `snapshot`'s silent truncation to `dw_capacity()` ever fires. | Capture `L` in the copy's hold, record `L` in the header, and refuse truncation (Section 6.3, step 2; D6). |
+| **R2** | Mis-route (layout diverges from the replay; duplicate after restart) | `install` releases the home gate and only then does `write_batch` trim the chains and cache the new base. A `routing_cursor` on another core that misses the cache in that window loads the new disk image (its `slots` were just updated, so `may_be_on_disk` is true) and pairs it with the untrimmed chain. Unlike `get_page`, the cursor has no consistency predicate, so it counts the folded records' fill twice. The miss is possible because a fresh page that went into the batch has no cached base until the publish. | Publish inside the home-gate hold, and add the predicate to `routing_cursor` (Section 6.3, step 5). |
+| **R3** | Spurious errors under write load | The buffer pool's miss reads `durable_lsn(scope)` and then calls `get_page(at = D)` (`cascade-bpm`, `page` and `page_mut`), with no retry on `TooOld`. If the scheduler ingests past `D` and the materializer folds the page before the compose, the base's page LSN is above `D` and the read fails `TooOld`. Today folds happen only at the bound or from the housekeeper. With a 20 ms cadence on hot pages this becomes routine. For a leader the newer page is the right answer anyway, because its pool never holds a page whose changes are not durable. | Kenneth to choose (Section 17, question 1). Recommended: one pool retry at a fresh durable LSN. |
+| **R4** | Contract violation | `set_read_floor` promises that versions at or above the floor stay readable (§4.5). Any fold to `L` above a registered floor makes reads between the floor and `L` fail `TooOld`. Inline flush already ignores floors; a background materializer makes it continuous. | `L = min(ingested, lowest floor)` (Section 6.3, step 2). Chain records past `L` stay pending, which the existing `materialized_through` trim already supports. |
+| R5 | Spin | `get_page`'s consistency retry loops without an await when the page is cached, so during the R2 window a reader on another core spins on the state mutex. R2's fix removes the window; the loop should still `yield` on retry. | Note for the implementation. |
+
+### 18.2. Load
+
+| # | Finding | Consequence | Recommendation |
+|---|---|---|---|
+| **L1** | The **home gate is store-wide** and `install` holds it across every write and sync of the batch's home phase (each touched file's sync and a `sync_namespace`). | With a materializer running continuously over many scopes, the gate is held a large share of the time. Every disk read in the store waits behind it: reader misses and the routing cursor's evicted-page loads, for every scope. A reader on scope A waits for scope B's syncs. | Per-file (or per-segment) home gates before background mode is used multi-tenant. CONTEXT.md already names this as the narrowing to do if a profile cares; the background materializer is that profile. |
+| **L2** | **Sync amplification.** One batch is one scope, one doublewrite area serves the whole store, and each batch costs 1 doublewrite sync, 2 syncs per touched segment, a namespace sync, 2 for the manifest and 1 to clear the doublewrite: at least 6 syncs. | Materialization throughput is bounded by batches per second, not bytes. With many lightly written scopes, each batch writes a few pages for 6+ syncs. A round over 1,000 active scopes costs thousands of syncs, so the cadence cannot be met, lag grows and pauses spread. | Cheap now: skip `sync_namespace` in `install` when no file was created; drop the doublewrite-clear sync (recovery already ignores a batch below the manifest's LSN, and an equal one is idempotent to redo); coalesce advance-only manifest moves across scopes. Larger: multi-scope batches (doublewrite format v2), Section 17, question 2. |
+| **L3** | **One scheduler core and one store-wide state mutex.** Every scope's decode and route runs on one task, and `routing_cursor` clones the open page's 8 KiB image under the store-wide mutex for every record. | Aggregate ingest is capped at what one core can route. The mutex is shared with every reader and with the materializer's publish, and its hold time includes an 8 KiB copy per record. | Shard the scheduler by scope across the chosen cores (D11), still a shared scheduler per §6.2 and §8's "cores chosen at boot". Have `routing_cursor` return the open page's fill (parsed header) instead of the image. Move to a per-scope state lock before background mode carries production load. |
+| L4 | **A pause moves pressure from memory to the log disk.** A paused or slow scope keeps its retention holder back, and the log store's low-water mark fails data appends for **every** scope on the stream (§5.4, item 7). | A slow page store for one scope can fill the shared log disk and stop other scopes' commits, which is the noisy-neighbor problem §1.1 exists to prevent. | Report page-store lag through the log store's holder lag (`retention_holders`) and rely on §4.4 promise 6's size limit when it is built. Until then, alert on `lag_bytes`. |
+
+### 18.3. Consistency with the architecture
+
+- **§6.4, "a read never changes disk state":** kept. Reads compose into a copy, and in background mode a paused reader waits for the materializer instead of flushing.
+- **§6.2, "a leader's miss at a recent LSN then waits for ingest to catch up":** in background mode it can also wait for one or two batches (Section 7.1). That is consistent with §6.2's own sizing note, which is why the soft watermark exists.
+- **§8, "background work runs as tasks on cores chosen at boot":** one scheduler on one core fits the letter but caps throughput (L3). The sharded scheduler fits it better.
+- **§2.4 and §5.3, "an idle scope holds no task and no timer":** this design keeps it. The log store's own flusher does not quite: it wakes every window (300 µs) even with nothing staged. That is store-wide, not per scope, so it does not break §5.3's letter, but it is a steady cost on an idle server. The page store deliberately does not copy that pattern (D7), which is why it needs the `Drop` wake.
+- **§4.5 read floors:** see R4.
+
+### 18.4. Corrections to v0.1
+
+1. v0.1 said the subscription forces log flushes at the tail. It does not (Section 12, item 1).
+2. v0.1 put a prefetch and a C3 re-check in the snapshot. The flush gate makes bases stable, so both are gone (Section 6.3, step 2).
+3. v0.1 said the recent-log cache would serve every resubscribe. It is 16 MiB store-wide (Section 16).
+4. v0.1 assumed the chains branch might already tolerate pages ahead of the manifest. It does not (Section 6.3), which confirms D6.
