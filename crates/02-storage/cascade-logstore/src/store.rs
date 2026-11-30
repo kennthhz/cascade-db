@@ -234,6 +234,21 @@ struct Inner {
     streams: HashMap<u32, StreamState>,
     scopes: HashMap<ScopeId, ScopeState>,
     staged_controls: Vec<ControlOp>,
+    /// Sequence numbers for control ops: the last one staged, and the
+    /// last one carried by a published frame. `open_writer`, create and
+    /// drop wait until theirs is published (§4.3 promise 1: the fence is
+    /// written only after any frame already in flight has completed).
+    controls_staged: u64,
+    controls_published: u64,
+    /// Bumped every time flush leadership is released — after a publish,
+    /// a failure, or a leader that found nothing to do. A task that lost
+    /// the leadership race waits for this to move instead of spinning.
+    flush_gen: u64,
+    gen_waiters: crate::pending::WaiterList<u64>,
+    /// S19 / §4.3 promise 7: a frame failed. Every scope on the stream is
+    /// failed; nothing is written until a new `open_writer` has made the
+    /// stream recoverable again (`recover_stream`).
+    stream_failed: bool,
     /// Per-segment in-flight read counts (§5.6): a segment is never
     /// reused while a reader holds it.
     readers: HashMap<u64, u32>,
@@ -337,6 +352,11 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             streams: HashMap::new(),
             scopes: HashMap::new(),
             staged_controls: Vec::new(),
+            controls_staged: 0,
+            controls_published: 0,
+            flush_gen: 0,
+            gen_waiters: crate::pending::WaiterList::new(),
+            stream_failed: false,
             readers: HashMap::new(),
         };
         // Manifest scopes seed the FULL record — the manifest was written
@@ -472,6 +492,10 @@ impl<D: BlockDevice + 'static> LogStore<D> {
         let body = manifest::encode(&manifest);
         let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
         bytes.extend_from_slice(&body);
+        // A leftover temp file may be one whose sync failed (S19 poisons
+        // it for good); removing it first gives this write a fresh file,
+        // so one failed manifest sync does not wedge every later one.
+        let _ = local.remove(&ctx, &FileName("MANIFEST.tmp".into())).await;
         write_file(&*local, &ctx, "MANIFEST.tmp", &bytes).await?;
         local
             .rename(&ctx, &FileName("MANIFEST.tmp".into()), &FileName(MANIFEST_NAME.into()))
@@ -555,14 +579,30 @@ impl<D: BlockDevice + 'static> LogStore<D> {
         }
         // Drop-guard release: the flag clears on EVERY exit from this
         // future — return, error, or panic unwind through the await —
-        // so leadership can never wedge.
-        struct Leader<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for Leader<'_> {
+        // so leadership can never wedge. The flag clears FIRST, then the
+        // generation moves and every parked task wakes: a woken task that
+        // retries finds leadership free, and a task that checked the
+        // generation before the bump is registered and gets the wake.
+        struct Leader<'a, D: BlockDevice + 'static>(&'a LogStore<D>);
+        impl<D: BlockDevice + 'static> Drop for Leader<'_, D> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                self.0.flush_leader.store(false, Ordering::Release);
+                let wakers: Vec<Waker> = {
+                    let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.flush_gen += 1;
+                    let mut w: Vec<Waker> =
+                        inner.gen_waiters.take_all().into_iter().map(|(_, w)| w).collect();
+                    for s in inner.scopes.values_mut() {
+                        w.extend(s.waiters.take_all().into_iter().map(|(_, w)| w));
+                    }
+                    w
+                };
+                for w in wakers {
+                    w.wake();
+                }
             }
         }
-        let _leader = Leader(&self.flush_leader);
+        let _leader = Leader(self);
         self.flush_some_inner().await
     }
 
@@ -578,14 +618,20 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             epoch: Epoch,
             durable_to: Lsn,
         }
-        let (planned, controls, st, st_incarnation) = {
+        let (planned, controls, st, st_incarnation, controls_through) = {
             let mut inner = self.inner.lock().expect("store lock");
+            if inner.stream_failed {
+                // Nothing is written on a failed stream (S19) until a
+                // writer reopens it through `recover_stream`.
+                return Ok(());
+            }
             if inner.staged_controls.is_empty()
                 && inner.scopes.values().all(|s| s.staged.is_empty())
             {
                 return Ok(());
             }
             let controls = std::mem::take(&mut inner.staged_controls);
+            let controls_through = inner.controls_staged;
             let mut views: Vec<ScopeQueue> = Vec::new();
             let mut indexes: Vec<ScopeId> = Vec::new();
             for (id, s) in inner.scopes.iter_mut() {
@@ -600,7 +646,24 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                     });
                 }
             }
-            let plan = plan_flush(&mut views, QUANTUM, FRAME_CAP);
+            let mut plan = plan_flush(&mut views, QUANTUM, FRAME_CAP);
+            // A group over one quantum waits for its deficit to grow
+            // across flushes (§5.4 item 3) — but a flush that plans
+            // nothing while such a group is staged would only fail its
+            // waiters. Run more DRR rounds within this flush until some
+            // group fits; every staged group is at most the frame cap
+            // (`check_group_sizes`), so this ends within cap/quantum
+            // rounds, and round robin across scopes is unchanged.
+            let mut rounds = 0usize;
+            while plan.is_empty()
+                && rounds <= FRAME_CAP / QUANTUM
+                && views
+                    .iter()
+                    .any(|q| q.groups.front().is_some_and(|g| g.bytes.len() <= FRAME_CAP))
+            {
+                plan = plan_flush(&mut views, QUANTUM, FRAME_CAP);
+                rounds += 1;
+            }
             // The planned groups leave `staged` for the frame's I/O, but
             // they stay visible as IN FLIGHT: the re-send identity check
             // reads them until the publish (or the failure) clears them.
@@ -641,7 +704,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                     durable_to,
                 });
             }
-            (planned, controls, st, st_incarnation)
+            (planned, controls, st, st_incarnation, controls_through)
         };
 
         // 2. Compose the frame (pure).
@@ -844,8 +907,12 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             }
             s.next_frame_seq = frame_seq + 1;
             s.write_offset = offset + frame_bytes.len() as u64;
+
             if s.ns_synced_segment != Some(seg_seq) {
                 s.ns_synced_segment = Some(seg_seq);
+            }
+            if !controls.is_empty() {
+                inner.controls_published = inner.controls_published.max(controls_through);
             }
             let cap = inner.config.cache_cap;
             for (p, ext) in planned.iter().zip(extents.iter()) {
@@ -895,15 +962,22 @@ impl<D: BlockDevice + 'static> LogStore<D> {
     /// bytes (§8.1: fence first, then discard), and rolls the stream to a
     /// fresh segment — a poisoned file never sees another write (§5.7).
     async fn fail_frame(&self, scope_ids: Vec<ScopeId>, e: IoError) -> Result<(), StoreError> {
+        let _ = &scope_ids;
         let waiters: Vec<Waker> = {
             let mut inner = self.inner.lock().expect("store lock");
-            for id in &scope_ids {
-                if let Some(s) = inner.scopes.get_mut(id) {
-                    s.failed = true;
-                    s.staged.clear();
-                    s.in_flight.clear();
-                    s.deficit = 0;
-                }
+            // §4.3 promise 7 / S19: the failure is for EVERY scope on the
+            // stream, not only the frame's — the stream's next frame would
+            // land past a frame whose fate is unknown. Nothing is written
+            // again until `recover_stream` has moved the durable restart
+            // point past it.
+            inner.stream_failed = true;
+            inner.staged_controls.clear();
+            for s in inner.scopes.values_mut() {
+                s.failed = true;
+                s.staged.clear();
+                s.in_flight.clear();
+                s.deficit = 0;
+                s.appended = s.durable;
             }
             let st = inner.streams.get_mut(&STREAM).expect("stream");
             st.cur_segment = st.pos.next_segment_seq;
@@ -922,6 +996,71 @@ impl<D: BlockDevice + 'static> LogStore<D> {
         Err(StoreError::Failed {
             scope: scope_ids.first().copied().unwrap_or(ScopeId(0)),
         })
+    }
+
+    /// Makes a failed stream writable again (S19, §5.7) without a restart.
+    /// `fail_frame` already rolled the stream to a fresh segment; this
+    /// writes a manifest whose scan position is that segment, so recovery
+    /// never reads the failed frame — whatever reached the old segment was
+    /// never acknowledged, and a reopened writer rewrites those LSNs under
+    /// its new epoch. Only once that manifest is durable is the stream
+    /// writable. Called by `open_writer`; a failure leaves it failed.
+    async fn recover_stream(&self) -> Result<(), StoreError> {
+        let failed = self.inner.lock().expect("store lock").stream_failed;
+        if !failed {
+            return Ok(());
+        }
+        self.write_manifest().await?;
+        self.inner.lock().expect("store lock").stream_failed = false;
+        Ok(())
+    }
+
+    /// Parks until flush leadership has been released since `seen` (the
+    /// `flush_gen` the caller read before trying to lead).
+    async fn wait_flush_gen(&self, seen: u64) {
+        futures_lite::future::poll_fn(|cx| {
+            let mut inner = self.inner.lock().expect("store lock");
+            if inner.flush_gen != seen {
+                return Poll::Ready(());
+            }
+            inner.gen_waiters.register(seen, cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Flushes until the control op numbered `seq` is in a published
+    /// frame. A frame already in flight completes first (flushes are
+    /// serial), so state read after this reflects it (§4.3 promise 1).
+    async fn flush_control(&self, scope: ScopeId, seq: u64) -> Result<(), StoreError> {
+        loop {
+            let seen = {
+                let inner = self.inner.lock().expect("store lock");
+                if inner.controls_published >= seq {
+                    return Ok(());
+                }
+                if inner.stream_failed {
+                    return Err(StoreError::Failed { scope });
+                }
+                inner.flush_gen
+            };
+            self.flush_some().await?;
+            let done = {
+                let inner = self.inner.lock().expect("store lock");
+                inner.controls_published >= seq
+            };
+            if done {
+                return Ok(());
+            }
+            self.wait_flush_gen(seen).await;
+        }
+    }
+
+    /// Stages a control op and returns its sequence number.
+    fn stage_control(inner: &mut Inner, op: ControlOp) -> u64 {
+        inner.controls_staged += 1;
+        inner.staged_controls.push(op);
+        inner.controls_staged
     }
 }
 
@@ -1021,6 +1160,7 @@ async fn scan_stream<H: BlockHandle + ?Sized>(
     let mut offset = from.scan_offset;
     let mut expected_seq = from.scan_frame_seq;
     loop {
+        let mut rolled = false;
         let fname = FileName(format!("seg-{STREAM}-{seq}"));
         let f = match h.open(ctx, &fname, false).await {
             Ok(f) => f,
@@ -1167,12 +1307,33 @@ async fn scan_stream<H: BlockHandle + ?Sized>(
                 // A full segment: roll; frame_seq continues.
                 seq += 1;
                 offset = 0;
+                rolled = true;
                 break;
             }
         }
-        if offset != 0 {
-            break; // the tail is torn: the stream resumes here
+        if rolled {
+            // Rolled at a full segment: the next one continues the stream.
+            continue;
         }
+        if offset == 0 {
+            // A segment whose first position holds no acceptable frame is
+            // the end of the stream (the first write into it tore).
+            break;
+        }
+        // The segment ended (end of file, never-written space, a torn or
+        // stale frame) at a nonzero offset. The flusher rolls whenever the
+        // next frame does not fit, so a segment usually ends with unused
+        // space and the stream continues at offset 0 of the next segment.
+        // At most one frame is ever written but not synced (§5.4 item 4),
+        // so a valid successor there was written only after everything
+        // accepted so far was synced: it continues the stream. A reused
+        // segment's stale frames fail the segment_seq check.
+        if next_segment_continues(h, ctx, seq + 1, expected_seq).await? {
+            seq += 1;
+            offset = 0;
+            continue;
+        }
+        break; // the tail is torn: the stream resumes here
     }
     // The scan is authoritative: rebuild the write head.
     if let Some(st) = inner.streams.get_mut(&STREAM) {
@@ -1195,6 +1356,35 @@ async fn scan_stream<H: BlockHandle + ?Sized>(
         s.cache_from = s.durable;
     }
     Ok(())
+}
+
+/// Whether segment `seq` starts with a frame header that continues the
+/// stream at `expected_seq` (§5.7: a roll leaves the previous segment's
+/// tail unused). Only the header is checked here; the scan validates the
+/// whole frame and stops at offset 0 if its trailer fails.
+async fn next_segment_continues<H: BlockHandle + ?Sized>(
+    h: &H,
+    ctx: &OpCtx<'_>,
+    seq: u64,
+    expected_seq: u64,
+) -> Result<bool, StoreError> {
+    let fname = FileName(format!("seg-{STREAM}-{seq}"));
+    let f = match h.open(ctx, &fname, false).await {
+        Ok(f) => f,
+        Err(e) if e.0.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(StoreError::Io(e.0)),
+    };
+    if h.len(f).await.map_err(ioe)? < PAD as u64 {
+        return Ok(false);
+    }
+    let head = h
+        .read_at(ctx, f, 0, cascade_types::AlignedBuf::zeroed(PAD))
+        .await
+        .map_err(ioe)?;
+    Ok(matches!(
+        frame::decode_header_only(&head.as_slice()[..FRAME_HEADER_LEN]),
+        Ok(hd) if hd.segment_seq == seq && hd.frame_seq == expected_seq
+    ))
 }
 
 fn ioe(e: IoError) -> StoreError {
@@ -1245,13 +1435,13 @@ fn staged_and_finish(
     if start.0 as usize + bytes.len() <= s.appended.0 as usize {
         return Ok(()); // pure re-send: no further effect
     }
-    // Identical overlap with an extension: stage the suffix.
+    // Identical overlap with an extension: stage the suffix, one group
+    // per mini-transaction (the suffix starts at `appended`, a group end).
     let suffix_at = s.appended.0 as usize - start.0 as usize;
     let suffix = &bytes[suffix_at..];
-    s.staged.push_back(PendingGroup {
-        bytes: suffix.to_vec(),
-        end_lsn: Lsn(start.0 + bytes.len() as u64),
-    });
+    let groups = split_groups(suffix, Lsn(start.0 + suffix_at as u64));
+    check_group_sizes(&groups, start)?;
+    s.staged.extend(groups);
     s.appended = Lsn(start.0 + bytes.len() as u64);
     s.spans.push(AppendSpan {
         start: Lsn(start.0 + suffix_at as u64),
@@ -1312,6 +1502,51 @@ fn check_framing(bytes: &[u8], start: Lsn, epoch: Epoch) -> Result<(), StoreErro
             at: Lsn(start.0 + at as u64),
             reason: FrameError::NotGroupEnd,
         });
+    }
+    Ok(())
+}
+
+/// Splits framed bytes (already checked by `check_framing`) into one
+/// pending group per mini-transaction (§5.4 item 3: the flusher cuts a
+/// scope's queue only at group ends). A writer sends a whole group-commit
+/// batch as one append; staging it as one group would make the batch, not
+/// the mini-transaction, the unit the DRR planner and the frame cap see.
+fn split_groups(bytes: &[u8], start: Lsn) -> Vec<PendingGroup> {
+    let mut out = Vec::new();
+    let mut group_start = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        // The bytes passed `check_framing`; a walk that fails anyway keeps
+        // the rest as one group rather than guess at boundaries.
+        let Ok(f) = walk(&bytes[at..]) else {
+            out.push(PendingGroup {
+                bytes: bytes[group_start..].to_vec(),
+                end_lsn: Lsn(start.0 + bytes.len() as u64),
+            });
+            return out;
+        };
+        at += f.total;
+        let ends_group = (f.format_version == 3 && f.group_end) || f.format_version == 2;
+        if ends_group || at == bytes.len() {
+            out.push(PendingGroup {
+                bytes: bytes[group_start..at].to_vec(),
+                end_lsn: Lsn(start.0 + at as u64),
+            });
+            group_start = at;
+        }
+    }
+    out
+}
+
+/// §5.4 item 6: a mini-transaction is at most the frame cap. A larger one
+/// could never be planned into any frame, so it is refused at the
+/// boundary instead of failing every later flush.
+fn check_group_sizes(groups: &[PendingGroup], start: Lsn) -> Result<(), StoreError> {
+    if groups.iter().any(|g| g.bytes.len() > FRAME_CAP) {
+        let _ = start;
+        return Err(StoreError::Unsupported(
+            "a mini-transaction exceeds the log store's 1 MiB frame cap",
+        ));
     }
     Ok(())
 }
@@ -1490,9 +1725,12 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                     return Ok(());
                 }
             }
-            let before = {
+            let (before, seen_gen) = {
                 let inner = self.inner.lock().expect("store lock");
-                inner.scopes.get(&scope).map(|s| s.durable).unwrap_or(Lsn(0))
+                (
+                    inner.scopes.get(&scope).map(|s| s.durable).unwrap_or(Lsn(0)),
+                    inner.flush_gen,
+                )
             };
             if !background {
                 // Waiting is what triggers a flush (§4.3). With a
@@ -1523,6 +1761,13 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 // background flusher's, or another task's inline one).
                 futures_lite::future::poll_fn(|cx| {
                     let mut inner = self.inner.lock().expect("store lock");
+                    // A leader that was busy when this task tried has
+                    // finished since: go round and try to lead again.
+                    let gen_moved = inner.flush_gen != seen_gen;
+                    let leader_busy = self.flush_leader.load(Ordering::Acquire);
+                    if gen_moved {
+                        return Poll::Ready(());
+                    }
                     if let Some(s) = inner.scopes.get_mut(&scope) {
                         // Dropped or failed: wake the loop head, which
                         // reports it. Re-queueing would park forever.
@@ -1542,7 +1787,12 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                         // writers stop. WITH a background flusher the
                         // staged bytes are covered within the window —
                         // the publish wakes us — so sleeping is correct.
-                        if !background && !s.staged.is_empty() {
+                        // ...but only when no flush is in flight: while one
+                        // is, retrying immediately returns at once and spins
+                        // (on one reactor, forever — the leader's I/O never
+                        // gets polled). Its release moves `flush_gen` and
+                        // wakes this registration.
+                        if !background && !s.staged.is_empty() && !leader_busy {
                             return Poll::Ready(());
                         }
                         s.waiters.register(lsn, cx.waker().clone());
@@ -1575,8 +1825,21 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
         epoch: Epoch,
     ) -> cascade_types::LocalBoxFuture<'a, Result<Lsn, StoreError>> {
         Box::pin(async move {
-            let key_id = {
+            // A failed stream is made writable again first (S19): nothing
+            // of this open is staged on a stream that cannot flush.
+            let recover = {
+                let inner = self.inner.lock().expect("store lock");
+                let s = inner.scopes.get(&scope).ok_or(StoreError::UnknownScope(scope))?;
+                !s.dropped && epoch > s.epoch && inner.stream_failed
+            };
+            if recover {
+                self.recover_stream().await?;
+            }
+            let seq = {
                 let mut inner = self.inner.lock().expect("store lock");
+                if inner.stream_failed {
+                    return Err(StoreError::Failed { scope });
+                }
                 let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
                 if s.dropped {
                     return Err(StoreError::Fenced { current: s.epoch });
@@ -1603,19 +1866,28 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
                 // (staged below) is what makes it durable.
                 s.epoch = epoch;
                 let key_id = s.key_id;
-                inner.staged_controls.push(ControlOp {
-                    kind: CTRL_EPOCH,
-                    scope,
-                    epoch,
-                    key_id,
-                });
-                key_id
+                Self::stage_control(
+                    &mut inner,
+                    ControlOp {
+                        kind: CTRL_EPOCH,
+                        scope,
+                        epoch,
+                        key_id,
+                    },
+                )
             };
-            let _ = key_id;
-            self.flush_some().await?;
+            // §4.3 promise 1: the fence is durable, and any frame that was
+            // already in flight has completed, before the durable LSN is
+            // read — an old-epoch frame publishing after this point would
+            // otherwise hand the new writer LSNs that are already taken.
+            self.flush_control(scope, seq).await?;
             self.write_manifest().await?;
-            let inner = self.inner.lock().expect("store lock");
-            Ok(inner.scopes.get(&scope).map(|s| s.durable).unwrap_or(Lsn(0)))
+            let mut inner = self.inner.lock().expect("store lock");
+            let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
+            // An in-flight old-epoch frame may have published while this
+            // open waited: the contiguity frontier starts at its end.
+            s.appended = s.appended.max(s.durable);
+            Ok(s.durable)
         })
     }
 
@@ -1737,19 +2009,22 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
                             }
                         }
                     } else {
-                        // Fresh append: stage as one group (S16 — the
-                        // planner never splits it).
-                        s.staged.push_back(PendingGroup {
-                            bytes: bytes.to_vec(),
-                            end_lsn: Lsn(start.0 + bytes.len() as u64),
-                        });
-                        s.appended = Lsn(start.0 + bytes.len() as u64);
-                        s.spans.push(AppendSpan {
-                            start,
-                            len: bytes.len(),
-                            max_commit_ts: meta.max_commit_ts,
-                        });
-                        Step::Done(Ok(()))
+                        // Fresh append: one staged group per
+                        // mini-transaction (S16 — the planner never
+                        // splits a group; §5.4 — it cuts only between).
+                        let groups = split_groups(bytes, start);
+                        if let Err(e) = check_group_sizes(&groups, start) {
+                            Step::Done(Err(e))
+                        } else {
+                            s.staged.extend(groups);
+                            s.appended = Lsn(start.0 + bytes.len() as u64);
+                            s.spans.push(AppendSpan {
+                                start,
+                                len: bytes.len(),
+                                max_commit_ts: meta.max_commit_ts,
+                            });
+                            Step::Done(Ok(()))
+                        }
                     }
                 };
                 match step {
@@ -2117,8 +2392,11 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
     ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let initial = Epoch::issued(initial.0);
-            {
+            let seq = {
                 let mut inner = self.inner.lock().expect("store lock");
+                if inner.stream_failed {
+                    return Err(StoreError::Failed { scope });
+                }
                 if inner.scopes.contains_key(&scope) {
                     return Err(StoreError::ScopeExists(scope));
                 }
@@ -2133,16 +2411,19 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
                         ..ScopeState::default()
                     },
                 );
-                inner.staged_controls.push(ControlOp {
-                    kind: CTRL_CREATE,
-                    scope,
-                    epoch: initial,
-                    key_id: key.key_id,
-                });
-            }
+                Self::stage_control(
+                    &mut inner,
+                    ControlOp {
+                        kind: CTRL_CREATE,
+                        scope,
+                        epoch: initial,
+                        key_id: key.key_id,
+                    },
+                )
+            };
             // The creation is durable before create returns (a control
             // extent — fencing's durability rides the same law, §5.2).
-            self.flush_some().await?;
+            self.flush_control(scope, seq).await?;
             self.write_manifest().await?;
             Ok(())
         })
@@ -2154,8 +2435,11 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
         scope: ScopeId,
     ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            {
+            let seq = {
                 let mut inner = self.inner.lock().expect("store lock");
+                if inner.stream_failed {
+                    return Err(StoreError::Failed { scope });
+                }
                 let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
                 // Fence every epoch at once.
                 s.epoch = Epoch(u64::MAX);
@@ -2166,14 +2450,17 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
                     // Freed once no holder remains (§4.6).
                     s.dropped = true;
                 }
-                inner.staged_controls.push(ControlOp {
-                    kind: CTRL_DROP,
-                    scope,
-                    epoch: Epoch(u64::MAX),
-                    key_id: 0,
-                });
-            }
-            self.flush_some().await?;
+                Self::stage_control(
+                    &mut inner,
+                    ControlOp {
+                        kind: CTRL_DROP,
+                        scope,
+                        epoch: Epoch(u64::MAX),
+                        key_id: 0,
+                    },
+                )
+            };
+            self.flush_control(scope, seq).await?;
             self.write_manifest().await?;
             Ok(())
         })

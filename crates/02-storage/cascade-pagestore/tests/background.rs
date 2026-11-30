@@ -823,14 +823,16 @@ fn a_paused_reader_sees_a_flush_failure() {
 /// no reachable scenario from `get_page` and is kept for future callers
 /// that park without a handle. The reachable shutdown law (tasks die
 /// with the store) is `bg_tasks_die_with_the_store_and_survive_a_flush_failure`.
-/// R4 under BACKGROUND mode:/// R4 under BACKGROUND mode: the floor binds while the scheduler ingests
-/// past it and the scope pauses at the bound. The drains respect
-/// `covered` (the materialized LSN never crosses the floor, the
-/// withheld chains never drain), the floor-bound advance writes the
-/// manifest ONCE (no per-tick loop), and moving the floor releases
-/// everything.
+/// R4 under BACKGROUND mode, with M7's rule (02-storage review): the
+/// chain bound WINS over a read floor. A floor below a bound's worth of
+/// log used to leave a paused scope with nothing it could drain — ingest
+/// stopped for good and a paused reader waited forever. Now a scope paused
+/// at the bound folds past the floor (readers below it get `TooOld` and
+/// retry newer), and ingest runs to the end. A scope NOT at the bound
+/// still holds its floor: a pinned chain is skipped by the materializer
+/// (no batch, no tick spent on it) until the floor moves.
 #[test]
-fn a_floor_holds_under_background_drains() {
+fn the_chain_bound_overrides_a_floor_under_background_drains() {
     let dev = Arc::new(MemBlockDevice::new());
     let log = open_log(dev.clone());
     let source: Arc<dyn LogSource> = log.clone();
@@ -855,51 +857,48 @@ fn a_floor_holds_under_background_drains() {
         let (end, _) = append_group(&log, SCOPE, at, xid, &rows);
         at = end.0;
     }
-    // The floor pins `covered` below the pending records: the drains
-    // cannot empty the chains, so the resume scan keeps the scope paused
-    // — a STABLE state (§7.2's hysteresis with nothing drainable), and
-    // exactly where the floor's promise meets the pause.
-    pump_until(&rt, "the scope settled into the floor-bound pause", || {
-        pages.stats(SCOPE).expect("stats").paused
+    pump_until(&rt, "ingest ran to the end through the bound", || {
+        let st = pages.stats(SCOPE).expect("stats");
+        st.ingested == Lsn(at) && !st.paused
     });
-    let stats = pages.stats(SCOPE).expect("stats");
-    assert!(
-        stats.ingested < Lsn(at),
-        "ingest stopped at the undrainable bound: {:?}",
-        stats.ingested
-    );
-    assert!(
-        stats.materialized <= end1,
-        "materialized {:?} crossed the floor {end1:?}",
-        stats.materialized
-    );
-    // Ingest STOPPED at the bound: groups 1..3 chained two pages (the
-    // bound), the drain emptied page 0's prefix (g1, below the floor),
-    // and groups 4..6 were never ingested — two undrainable pages.
-    assert_eq!(stats.dirty_pages, 2, "the bound's two pages, held by the floor");
     assert!(pages.bg_stats().pauses >= 1, "the bound paused ingest at least once");
-    // A floor holding `covered` makes further flushes a no-op, not a
-    // manifest-write loop: many ticks, one write.
-    let before = pages.bg_stats();
-    for _ in 0..10 {
-        rt.pump();
-    }
-    let after = pages.bg_stats();
-    assert_eq!(after.batches, before.batches, "no page writes while pinned");
-    // Moving the floor releases the withheld records. The materializer
-    // is parked on its cadence tick (the no-op Clean arm sleeps one
-    // interval): move VIRTUAL time so the tick fires, then drain.
+    assert!(
+        pages.stats(SCOPE).expect("stats").materialized > end1,
+        "the paused scope folded past the floor"
+    );
+
+    // Not at the bound: the floor holds. Raise it to the current end, add
+    // one group above it, and the group's chain stays pending — skipped,
+    // not retried every tick.
     with_ctx(|ctx| {
         block_on(pages.set_read_floor(ctx, SCOPE, cascade_storage_api::types::ReaderId(1), Lsn(at)))
             .expect("floor moves");
     });
-    rt.advance(Duration::from_millis(20));
+    pump_until(&rt, "drained to the floor", || {
+        pages.stats(SCOPE).expect("stats").dirty_pages == 0
+    });
+    let (end7, _) = append_group(&log, SCOPE, at, 7, &[row(3000, b'q')]);
+    pump_until(&rt, "the group above the floor was ingested", || {
+        pages.stats(SCOPE).expect("stats").ingested == end7
+    });
+    let before = pages.bg_stats();
+    for _ in 0..10 {
+        rt.advance(Duration::from_millis(20));
+        rt.pump();
+    }
+    let stats = pages.stats(SCOPE).expect("stats");
+    assert_eq!(stats.dirty_pages, 1, "the chain above the floor stays pending");
+    assert!(stats.materialized <= Lsn(at), "nothing folded past the floor");
+    assert_eq!(pages.bg_stats().batches, before.batches, "no batch spent on a pinned scope");
+    // Moving the floor releases it.
+    with_ctx(|ctx| {
+        block_on(pages.set_read_floor(ctx, SCOPE, cascade_storage_api::types::ReaderId(1), end7))
+            .expect("floor moves");
+    });
     pump_until(&rt, "the drain crossed the released floor", || {
         let stats = pages.stats(SCOPE).expect("stats");
-        stats.materialized == Lsn(at) && !stats.paused
+        stats.materialized == end7 && stats.dirty_pages == 0
     });
-    let stats = pages.stats(SCOPE).expect("stats");
-    assert_eq!(stats.dirty_pages, 0, "everything drained once released");
 }
 
 /// The review's sharpest finding, pinned: a read floor landing
@@ -1028,4 +1027,90 @@ fn reopen_inline<D: BlockDevice + 'static>(
             config,
         ))
     })
+}
+
+/// H4 (02-storage review): a floor inside a COMMIT record — in no chain
+/// — used to reach the doublewrite header unsnapped; recovery then resumed
+/// ingest mid-record and the scope could never ingest again.
+#[test]
+fn a_floor_inside_a_page_neutral_record_recovers_on_a_record_boundary() {
+    let dev = Arc::new(CutDevice::new(0xF100D, true));
+    let log = open_log(dev.clone());
+    let source: Arc<dyn LogSource> = log.clone();
+    let pages = open_pages(dev.clone(), source, no_backpressure(64));
+    let node = node_of(dev.clone(), log.clone(), pages.clone());
+    create_scope(&node, SCOPE);
+    let end1 = append_group(&log, SCOPE, 0, 1, &[row(3000, b'a')]).0;
+    // Group 2 spans [end1, end2); the floor lands INSIDE its insert.
+    let end2 = append_group(&log, SCOPE, end1.0, 2, &[row(3000, b'b')]).0;
+    let mid_record = Lsn(end2.0 - 6);
+    with_ctx(|ctx| {
+        block_on(pages.set_read_floor(ctx, SCOPE, cascade_storage_api::types::ReaderId(1), mid_record))
+            .expect("floor");
+    });
+    let (end3, _) = append_group(&log, SCOPE, end2.0, 3, &[row(3000, b'c')]);
+    with_ctx(|ctx| block_on(pages.catch_up(ctx, SCOPE, end3))).expect("catches up");
+
+    // The flush crashes after the doublewrite area's SYNC lands (the
+    // second counted op): the batch is durable in the doublewrite copy,
+    // the manifest is not — exactly the state recovery completes.
+    dev.arm(2);
+    let _ = with_ctx(|ctx| block_on(pages.flush(ctx, SCOPE)));
+    assert!(dev.crashed(), "the flush crashed the device");
+    drop(node);
+    dev.revive();
+    let reopened = reopen_inline(&dev, &log, no_backpressure(64)).expect("reopens");
+    let st = reopened.stats(SCOPE).expect("stats");
+    assert!(st.ingested <= end2, "recovery resumed at or below the floor");
+    let node = node_of(dev.clone(), log.clone(), reopened);
+    catch_up(&node, SCOPE, end3).expect("re-ingests from a record boundary");
+}
+
+/// M3 (02-storage review): a reader paused at the chain bound when its
+/// scope is detached wakes with `UnknownScope`. Detach wakes the drain
+/// waiters without moving the drain epoch, and the waiter used to
+/// re-register on that wake and park forever.
+#[test]
+fn a_paused_reader_of_a_detached_scope_wakes() {
+    let paused_config = Config {
+        cache_pages: 0,
+        max_dirty_pages: 2,
+        max_chain_records: 64,
+        ..Config::default()
+    };
+    let (_dev, log, node, rt) = bg_boot(paused_config);
+    let mut at = 0u64;
+    for i in 0..6u64 {
+        let rows = vec![row(3000, b'a' + i as u8), row(3000, b'z' - i as u8)];
+        let (end, _) = append_group(&log, SCOPE, at, i + 1, &rows);
+        at = end.0;
+    }
+    let key = PageKey {
+        segment: SEGMENT,
+        page_no: 5,
+    };
+    // The rig is never pumped below: the materializer never drains, so
+    // the reader stays paused until the detach.
+    let reader = {
+        let pages = Arc::clone(&node.pages);
+        std::thread::spawn(move || {
+            with_ctx(|ctx| block_on(pages.get_page(ctx, SCOPE, key, Lsn(at))))
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !node.pages.stats(SCOPE).expect("stats").paused {
+        std::thread::yield_now();
+        assert!(Instant::now() < deadline, "the reader never paused");
+    }
+    // Let the reader reach its park.
+    std::thread::sleep(Duration::from_millis(50));
+    with_ctx(|ctx| block_on(node.pages.detach(ctx, SCOPE))).expect("detaches");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !reader.is_finished() {
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(Instant::now() < deadline, "the paused reader of a detached scope never woke");
+    }
+    let r = reader.join().expect("the reader thread ends");
+    assert!(matches!(r, Err(StoreError::UnknownScope(_))), "got {r:?}");
+    drop(rt);
 }
