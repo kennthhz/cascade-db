@@ -1823,13 +1823,13 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
         Box::pin(async move {
             // A failed stream is made writable again first (S19): nothing
             // of this open is staged on a stream that cannot flush.
-            {
+            let recover = {
                 let inner = self.inner.lock().expect("store lock");
                 let s = inner.scopes.get(&scope).ok_or(StoreError::UnknownScope(scope))?;
-                if !s.dropped && epoch > s.epoch && inner.stream_failed {
-                    drop(inner);
-                    self.recover_stream().await?;
-                }
+                !s.dropped && epoch > s.epoch && inner.stream_failed
+            };
+            if recover {
+                self.recover_stream().await?;
             }
             let seq = {
                 let mut inner = self.inner.lock().expect("store lock");

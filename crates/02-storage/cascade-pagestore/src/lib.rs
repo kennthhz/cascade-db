@@ -944,12 +944,21 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 Now::Gone => return Err(StoreError::UnknownScope(scope)),
                 Now::Wait => {}
             }
+            // Any wake after registering re-runs the checks above (M3):
+            // detach and `Drop` wake the waiters without moving the epoch,
+            // and re-registering on such a wake would park a reader of a
+            // detached scope forever.
+            let mut registered = false;
             std::future::poll_fn(|cx| {
+                if registered {
+                    return std::task::Poll::Ready(());
+                }
                 let mut ws = lock(&bg.drain_waiters);
                 if bg.drain_epoch.load(std::sync::atomic::Ordering::Acquire) != seen {
                     return std::task::Poll::Ready(());
                 }
                 ws.push((seen, cx.waker().clone()));
+                registered = true;
                 std::task::Poll::Pending
             })
             .await;
@@ -976,7 +985,6 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
     /// scope sees it in the same wake.
     pub(crate) fn bump_drain(&self) {
         let Some(bg) = self.bg() else { return };
-        bg.drain_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut resumed = Vec::new();
         {
             let st = self.st();
@@ -995,7 +1003,17 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             }
             bg.stats.resumes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let waiters = std::mem::take(&mut *lock(&bg.drain_waiters));
+        // The epoch moves AFTER the state it announces (M2): a waiter that
+        // read the old epoch and then saw `paused` still set is either
+        // registered before the take below (and woken), or sees the new
+        // epoch when it tries to register. Bumping first left a window
+        // where it read the new epoch, saw the old state, and registered
+        // after the take — parked until some later batch.
+        let waiters = {
+            let mut ws = lock(&bg.drain_waiters);
+            bg.drain_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            std::mem::take(&mut *ws)
+        };
         for (_, w) in waiters {
             w.wake();
         }
@@ -1386,8 +1404,8 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         let (composed, page_lsn) = loop {
             // Warm the cache first (a disk load takes the home gate and
             // may race a publish; the retry below re-reads both halves).
-            let _ = self.page_data(ctx, scope, key).await?;
-            let (base, chain) = {
+            let warmed = self.page_data(ctx, scope, key).await?;
+            let (base, chain, may_be_on_disk) = {
                 let st = self.st();
                 let s = Self::scope(&st, scope)?;
                 (
@@ -1396,11 +1414,19 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                         page_lsn: e.page_lsn,
                     }),
                     s.chains.get(&key).cloned().unwrap_or_default(),
+                    s.slots.get(&key.segment).copied().unwrap_or(0) > key.page_no,
                 )
             };
-            let consistent = chain
-                .first()
-                .map_or(true, |e| e.start >= base.as_ref().map_or(Lsn(0), |b| b.page_lsn));
+            // A base that is absent although the page may be on disk was
+            // evicted by another core between the warm-up above and this
+            // hold (M1): composing it as zeros would serve a silently empty
+            // page. Not consistent — retry, which reloads it.
+            // (A warm-up that found nothing is a final answer — the disk
+            // holds no record for this page — and zeros are right.)
+            let consistent = !(base.is_none() && may_be_on_disk && warmed.is_some())
+                && chain
+                    .first()
+                    .map_or(true, |e| e.start >= base.as_ref().map_or(Lsn(0), |b| b.page_lsn));
             if !consistent {
                 // A publish raced the split read: retry. One cooperative
                 // yield first, as `routing_cursor`'s retry does — the
@@ -1603,6 +1629,11 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
                 // memory. Reads at or below `ingested` still work (§7.4).
                 continue;
             }
+            if !s.chains.is_empty() && !Self::can_fold(s) {
+                // M7: a floor pins every pending record; a batch would be
+                // empty. Its chains wait for the floor (or the bound).
+                continue;
+            }
             if !s.chains.is_empty() {
                 let fullness = f32::max(
                     s.chain_records as f32 / self.config.max_chain_records as f32,
@@ -1657,7 +1688,7 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
         if st
             .scopes
             .values()
-            .any(|s| !s.chains.is_empty() && s.flush_failed.is_none())
+            .any(|s| !s.chains.is_empty() && s.flush_failed.is_none() && Self::can_fold(s))
         {
             return Some(cfg.materialize_interval);
         }
@@ -1673,6 +1704,30 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             })
             .min()
             .map(|earliest| earliest.checked_duration_since(now).unwrap_or_default())
+    }
+
+    /// The lowest registered read floor of a scope, if any.
+    fn lowest_floor(s: &ScopeState) -> Option<Lsn> {
+        s.read_floors.values().copied().min()
+    }
+
+    /// Whether a batch for this scope can fold anything: some chain record
+    /// ends at or below the lowest floor — or the scope is paused at the
+    /// chain bound, which overrides floors (M7). A pinned scope is skipped
+    /// by the materializer's pick, the way a flush-failed one is, so it
+    /// does not take every tick from the scopes that can progress.
+    fn can_fold(s: &ScopeState) -> bool {
+        if s.paused {
+            return true;
+        }
+        match Self::lowest_floor(s) {
+            None => true,
+            Some(f) => s
+                .chains
+                .values()
+                .filter_map(|c| c.first())
+                .any(|e| e.end <= f.min(s.ingested)),
+        }
     }
 
     /// The scope's materialization batch (§6.3): pages with pending
@@ -1701,7 +1756,12 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             // floor and the fold behind `TooOld`. Records above `covered`
             // stay pending: the publish trims each page's live chain to
             // the copied PREFIX, so they survive for the next batch.
-            let floor = s.read_floors.values().copied().min();
+            // M7 (02-storage review), decided: the chain bound wins over a
+            // floor. A scope paused at the bound folds everything it has
+            // ingested — a floor that held it would leave the pause with
+            // nothing to drain, and its readers waiting forever; readers
+            // below the fold get `TooOld` and retry at a newer LSN.
+            let floor = if s.paused { None } else { Self::lowest_floor(s) };
             let covered = floor.map_or(s.ingested, |f| f.min(s.ingested));
             let mut keys: Vec<PageKey> = s.chains.keys().copied().collect();
             keys.sort_unstable_by_key(|k| {
@@ -1742,24 +1802,31 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             // neither in any image nor ever re-pulled — silent loss, and
             // the next decode would fail mid-record. So `covered` stops
             // at the FIRST not-fully-covered record's start.
+            //
+            // Snapping only to chain records is not enough: page-neutral
+            // records (commits, heartbeats) are in no chain, and a floor
+            // inside one used to pass through unsnapped (H4). So `covered`
+            // is the END OF A RECORD the store knows: the latest chain
+            // record ending at or below the floor, or the materialized LSN
+            // (a boundary) when there is none. Every chain record ending at
+            // or below the floor still ends at or below `covered` — records
+            // do not overlap, so none lies between — and page-neutral
+            // records between `covered` and the floor are simply ingested
+            // again after a crash, which changes no page.
             let raw = covered;
-            // Per chain: where its first not-fully-covered record starts.
-            // The GLOBAL frontier is the MINIMUM — a flattened `find`
-            // would be HashMap-order-dependent, and a second chain's
-            // later boundary must not let `covered` past an earlier
-            // chain's straddling record.
-            let covered = s
-                .chains
-                .values()
-                .map(|c| {
-                    c.iter()
-                        .find(|e| e.end > raw)
-                        .map(|e| e.start)
-                        .unwrap_or(raw)
-                })
-                .min()
-                .unwrap_or(raw)
-                .min(raw);
+            let covered = if raw >= s.ingested {
+                s.ingested
+            } else {
+                s.chains
+                    .values()
+                    .flatten()
+                    .map(|e| e.end)
+                    .filter(|end| *end <= raw)
+                    .max()
+                    .unwrap_or(s.materialized)
+                    .max(s.materialized)
+                    .min(raw)
+            };
             let pending_past_cover = s
                 .chains
                 .values()
@@ -2289,6 +2356,7 @@ impl<D: BlockDevice, P: RedoPlan> PageStore<D, P> {
             st.scopes_gen += 1;
         }
         let Some(bg) = self.bg() else { return };
+        bg.gen_bumps.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         bg.wake_sched();
         let waiters = std::mem::take(&mut *lock(&bg.drain_waiters));
         for (_, w) in waiters {
@@ -2744,11 +2812,25 @@ impl<D: BlockDevice, P: RedoPlan> PageSource for PageStore<D, P> {
         lsn: Lsn,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            // Recorded. Page versions arrive with the managed service
-            // (§6.5); until then no version is ever discarded, so no floor
-            // has anything to enforce.
-            let mut st = self.st();
-            Self::scope_mut(&mut st, scope)?.read_floors.insert(reader, lsn);
+            // R4: a batch never folds past the lowest floor (unless the
+            // scope is paused at the chain bound — M7). A reader's floor
+            // only moves forward: a floor that moved back below what was
+            // already folded would promise reads the store answers with
+            // `TooOld`.
+            let changed = {
+                let mut st = self.st();
+                let floors = &mut Self::scope_mut(&mut st, scope)?.read_floors;
+                let f = floors.entry(reader).or_insert(lsn);
+                let moved = lsn > *f;
+                *f = (*f).max(lsn);
+                moved
+            };
+            // A raised floor may unpin chains the materializer skipped.
+            if changed {
+                if let Some(bg) = self.bg() {
+                    bg.wake_mat();
+                }
+            }
             Ok(())
         })
     }
