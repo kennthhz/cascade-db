@@ -37,6 +37,8 @@ use cascade_wal_format::walk;
 use crate::frame::{self, Extent, ExtentKind, FrameHeader, FRAME_HEADER_LEN, PAD};
 use crate::manifest::{self, ExtentRun, Manifest, StreamPosition};
 
+use cascade_rt_api::Rt;
+
 /// 64 MiB — the segment size (§5.2; a starting value, §11 item 5).
 const SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 /// DRR quantum (§5.4, default 64 KiB).
@@ -47,6 +49,31 @@ const FRAME_CAP: usize = 1024 * 1024;
 /// moved to their own stream later).
 const STREAM: u32 = 0;
 const MANIFEST_NAME: &str = "MANIFEST";
+
+/// The recent-log cache's default cap (§5.3: "the last few megabytes").
+/// The cache is a pure optimization — the re-send identity check (§4.3
+/// promise 3) verifies evicted regions against the device through the
+/// extent index, so the cap bounds memory, never the law.
+pub const DEFAULT_CACHE_CAP: usize = 16 * 1024 * 1024;
+
+/// Store tuning (§5.3/§5.2 starting values, §11 item 5). `LogStore::open`
+/// applies the defaults; `open_with` overrides them (tests tune the
+/// segment size and the cache cap down).
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    /// The per-scope recent-log cache's byte cap (§5.3). Oldest bytes
+    /// trim first once the cap is crossed; the re-send identity check
+    /// falls back to device reads for what it trimmed.
+    pub cache_cap: usize,
+    /// The segment file size (§5.2, default 64 MiB).
+    pub segment_size: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { cache_cap: DEFAULT_CACHE_CAP, segment_size: SEGMENT_SIZE }
+    }
+}
 
 /// Control-op kinds (the control extent payload, §5.2): 21 bytes each —
 /// kind, scope, epoch, key id. Control extents are what make fencing and
@@ -104,8 +131,14 @@ struct ScopeState {
     /// promise 2's `expected`).
     appended: Lsn,
     staged: VecDeque<PendingGroup>,
+    /// Groups taken by a flush whose frame is in I/O (planned but not
+    /// published): the re-send identity check (§4.3 promise 3) reads
+    /// them — a retry landing on an in-flight region must still be
+    /// verifiable as identical, or it would be refused as Conflict.
+    /// Cleared at publish; discarded with everything else at fail_frame.
+    in_flight: Vec<PendingGroup>,
     deficit: usize,
-    waiters: Vec<(Lsn, Waker)>,
+    waiters: crate::pending::WaiterList<Lsn>,
     holders: HashMap<RetentionHolder, Lsn>,
     /// The extent index: located LSN ranges (§5.3), rebuilt by the scan.
     runs: Vec<ExtentRun>,
@@ -127,8 +160,9 @@ impl Default for ScopeState {
             durable: Lsn(0),
             appended: Lsn(0),
             staged: VecDeque::new(),
+            in_flight: Vec::new(),
             deficit: 0,
-            waiters: Vec::new(),
+            waiters: crate::pending::WaiterList::new(),
             holders: HashMap::new(),
             runs: Vec::new(),
             spans: Vec::new(),
@@ -183,15 +217,26 @@ struct StreamState {
     /// The last segment whose directory entry was namespace-synced (§4.8:
     /// a fresh file's fdatasync does not persist its directory entry).
     ns_synced_segment: Option<u64>,
+    /// Segments whose every extent is below the retained floor (or whose
+    /// scope is gone), with a durable manifest no longer referencing
+    /// them, and no read in flight (§5.6) — candidates for reuse at the
+    /// next roll. In-memory bookkeeping: a crash rebuilds it by the same
+    /// detection, and a rename that turns out missing (the rename never
+    /// persisted) is tolerated at roll time with a fresh segment.
+    retired: Vec<u64>,
 }
 
 struct Inner {
     incarnation: u64,
     next_scope_id: u64,
     clean_shutdown: bool,
+    config: Config,
     streams: HashMap<u32, StreamState>,
     scopes: HashMap<ScopeId, ScopeState>,
     staged_controls: Vec<ControlOp>,
+    /// Per-segment in-flight read counts (§5.6): a segment is never
+    /// reused while a reader holds it.
+    readers: HashMap<u64, u32>,
 }
 
 /// The log store (§5): one instance per process (single server) or per
@@ -202,16 +247,24 @@ pub struct LogStore<D: BlockDevice + 'static> {
     /// Flush leadership (§5.4 item 4): at most one frame composed-to-
     /// published per stream at a time.
     flush_leader: std::sync::atomic::AtomicBool,
+    /// A background flusher task owns the flushing (§5.4's production
+    /// shape, started by [`LogStore::start_flusher`]): `flush_until`
+    /// parks instead of inline-flushing, and durability advances within
+    /// the flusher's window with no waiter at all.
+    flusher_running: std::sync::atomic::AtomicBool,
     /// This store's own handle, for subscriptions (which must outlive
-    /// the `&self` that spawned them).
+    /// the `&self` that spawned them) and the flusher task.
     me: OnceLock<std::sync::Weak<LogStore<D>>>,
 }
 
 impl<D: BlockDevice + 'static> LogStore<D> {
-    /// Opens the store: read the manifest (a fresh one on a new device),
-    /// bump the incarnation, run the §5.7 recovery scan, write the
-    /// manifest back — all before any frame is written.
+    /// Opens the store with the defaults (§5.2/§5.3 starting values).
     pub async fn open(dev: Arc<D>) -> Result<Arc<Self>, StoreError> {
+        Self::open_with(dev, Config::default()).await
+    }
+
+    /// Opens the store with explicit tuning.
+    pub async fn open_with(dev: Arc<D>, config: Config) -> Result<Arc<Self>, StoreError> {
         let local = dev.local();
         let span = cascade_telemetry::Span::noop();
         let ctx = OpCtx::new(cascade_storage_api::TenantContext::for_database(cascade_types::DatabaseId(0)), &span);
@@ -280,9 +333,11 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             incarnation: m.incarnation,
             next_scope_id: m.next_scope_id,
             clean_shutdown: false,
+            config,
             streams: HashMap::new(),
             scopes: HashMap::new(),
             staged_controls: Vec::new(),
+            readers: HashMap::new(),
         };
         // Manifest scopes seed the FULL record — the manifest was written
         // from durable state, so its durable/appended/index are the truth
@@ -328,9 +383,27 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 write_offset: seed_pos.scan_offset,
                 next_frame_seq: seed_pos.scan_frame_seq,
                 ns_synced_segment: None,
+                retired: Vec::new(),
             },
         );
-        scan_stream(&*local, &ctx, &mut inner, &seed_pos, clean_end).await?;
+        scan_stream(
+            &*local,
+            &ctx,
+            &mut inner,
+            &seed_pos,
+            clean_end,
+            config.segment_size,
+        )
+        .await?;
+        // §5.6 detection runs at open too: the scan rebuilt the live
+        // runs, so segments below the write head with no live extents are
+        // reusable — and the manifest `open` writes just afterwards is
+        // exactly the durable manifest that no longer references them.
+        {
+            let newly = detect_retired(&inner);
+            let s = inner.streams.get_mut(&STREAM).expect("stream seeded");
+            s.retired = newly;
+        }
 
         inner.incarnation = m.incarnation;
         let store = Arc::new(LogStore {
@@ -338,6 +411,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             inner: Mutex::new(inner),
             me: OnceLock::new(),
             flush_leader: std::sync::atomic::AtomicBool::new(false),
+            flusher_running: std::sync::atomic::AtomicBool::new(false),
         });
         let _ = store.me.set(Arc::downgrade(&store));
         store.write_manifest().await?;
@@ -407,6 +481,65 @@ impl<D: BlockDevice + 'static> LogStore<D> {
         Ok(())
     }
 
+    /// Starts the per-stream flusher task (§5.4's production shape) on
+    /// `rt` — the injected runtime, so the store never spawns a thread or
+    /// picks a core itself (Rule 4). Every `window`, the task drains
+    /// whatever is staged into one frame: a commit's durability then
+    /// advances without any waiter of its own, and a waiter's park is
+    /// bounded by the window — the group-commit delay (§5.4 item 5).
+    ///
+    /// While a flusher runs, `flush_until` stops inline-flushing (the
+    /// background task owns the flushing; ownership is what makes the
+    /// window the latency bound) — the store's own control-op flushes
+    /// (`open_writer`, `create_scope`, `drop_scope`) stay synchronous,
+    /// because their durability is their contract (§4.3 promise 1).
+    ///
+    /// The task holds the store through a `Weak`: the last strong handle
+    /// dropping ends the task on its next wake. Fire-and-forget per the
+    /// `Rt` contract; nothing here joins it.
+    pub fn start_flusher(&self, rt: Arc<dyn Rt>, window: std::time::Duration) {
+        self.flusher_running.store(true, Ordering::Release);
+        let weak = self
+            .me
+            .get()
+            .expect("start_flusher on a live store")
+            .clone();
+        let rt_for_task = Arc::clone(&rt);
+        let task: cascade_types::LocalBoxFuture<'static, ()> = Box::pin(async move {
+            let rt = rt_for_task;
+            loop {
+                let Some(store) = weak.upgrade() else {
+                    return; // the store is gone; so is this task
+                };
+                rt.sleep(window).await;
+                if store.anything_staged() {
+                    // A failed frame has already failed its scopes (S19):
+                    // appends refuse, waiters wake, and nothing is staged —
+                    // the loop keeps ticking harmlessly until the store is
+                    // reopened. Never propagate: a dead flusher task would
+                    // strand every future waiter with no inline fallback.
+                    if let Err(_e) = store.flush_some().await {
+                        cascade_telemetry::log(
+                            cascade_telemetry::Level::Warn,
+                            "logstore_flusher_frame_failed",
+                            &[],
+                        );
+                    }
+                }
+                drop(store);
+            }
+        });
+        rt.spawn_local(task);
+    }
+
+    /// Whether any work is waiting to be flushed (record groups or
+    /// control ops) — the flusher's tick predicate.
+    fn anything_staged(&self) -> bool {
+        let inner = self.inner.lock().expect("store lock");
+        !inner.staged_controls.is_empty()
+            || inner.scopes.values().any(|s| !s.staged.is_empty())
+    }
+
     /// Builds and persists one frame from the staged queues (inline flush,
     /// §4.3: waiting triggers it). Gated by a flush leadership CAS (§5.4
     /// item 4: at most one frame written but not yet synced per stream) —
@@ -445,7 +578,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             epoch: Epoch,
             durable_to: Lsn,
         }
-        let (planned, controls, st) = {
+        let (planned, controls, st, st_incarnation) = {
             let mut inner = self.inner.lock().expect("store lock");
             if inner.staged_controls.is_empty()
                 && inner.scopes.values().all(|s| s.staged.is_empty())
@@ -468,11 +601,18 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 }
             }
             let plan = plan_flush(&mut views, QUANTUM, FRAME_CAP);
-            // Unsent groups go back; deficits persist for the next flush.
+            // The planned groups leave `staged` for the frame's I/O, but
+            // they stay visible as IN FLIGHT: the re-send identity check
+            // reads them until the publish (or the failure) clears them.
             for (i, id) in indexes.iter().enumerate() {
                 let s = inner.scopes.get_mut(id).expect("came from scopes");
                 s.staged = std::mem::take(&mut views[i].groups);
                 s.deficit = views[i].deficit;
+            }
+            for (scope, groups) in &plan {
+                if let Some(s) = inner.scopes.get_mut(scope) {
+                    s.in_flight.extend(groups.iter().cloned());
+                }
             }
             if plan.is_empty() && controls.is_empty() {
                 if let Some(oldest) = indexes.first() {
@@ -486,6 +626,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 return Ok(());
             }
             let st = inner.streams.get(&STREAM).expect("stream seeded").clone();
+            let st_incarnation = inner.incarnation;
             let mut planned = Vec::new();
             for (scope, groups) in plan {
                 let s = inner.scopes.get(&scope).expect("planned from scopes");
@@ -500,7 +641,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                     durable_to,
                 });
             }
-            (planned, controls, st)
+            (planned, controls, st, st_incarnation)
         };
 
         // 2. Compose the frame (pure).
@@ -533,37 +674,108 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 bytes: c.encode(),
             });
         }
-        let incarnation = {
-            let inner = self.inner.lock().expect("store lock");
-            inner.incarnation
-        };
-        let header = FrameHeader {
-            stream: STREAM,
-            segment_seq: st.cur_segment,
-            frame_seq: st.next_frame_seq,
-            incarnation,
-            payload_len: 0, // encoder computes
-            extent_count: extents.len() as u32,
-        };
         let mut frame_scope_ids: Vec<ScopeId> = planned.iter().map(|p| p.scope).collect();
         for c in &controls {
             if !frame_scope_ids.contains(&c.scope) {
                 frame_scope_ids.push(c.scope);
             }
         }
-        let frame_bytes = frame::encode_frame(&header, &extents);
 
-        // Roll the segment when this frame would not fit (§5.2).
-        let (seg_seq, offset, frame_seq) = {
-            let mut inner = self.inner.lock().expect("store lock");
-            let s = inner.streams.get_mut(&STREAM).expect("stream");
-            if s.write_offset + frame_bytes.len() as u64 > SEGMENT_SIZE {
-                s.cur_segment = s.pos.next_segment_seq;
-                s.pos.next_segment_seq += 1;
-                s.write_offset = 0;
+        // Roll the segment when this frame would not fit (§5.2) —
+        // preferring the OLDEST retired segment (§5.6: reuse renames the
+        // oldest free segment to the next sequence number and keeps its
+        // preallocation). Decision under the lock; the rename is I/O and
+        // runs outside it; the publish applies the roll. THE DECISION
+        // COMES FIRST: the header below must carry the segment the frame
+        // will actually land in — a header naming the old segment in the
+        // new segment's file is exactly the stale-frame shape recovery
+        // is built to DISCARD, which would discard acked data. (Found by
+        // the reuse tests: no slice-3 test ever rolled a segment, so the
+        // header/segment mismatch rolled with it.)
+        enum Roll {
+            Stay,
+            Fresh,
+            Reuse { from: u64, to: u64 },
+        }
+        let frame_len = frame::encode_frame(
+            &FrameHeader {
+                stream: STREAM,
+                segment_seq: st.cur_segment,
+                frame_seq: st.next_frame_seq,
+                incarnation: st_incarnation,
+                payload_len: 0, // length probe only
+                extent_count: extents.len() as u32,
+            },
+            &extents,
+        )
+        .len();
+        let (seg_seq, offset, frame_seq, roll) = {
+            let inner = self.inner.lock().expect("store lock");
+            let seg_size = inner.config.segment_size;
+            let s = inner.streams.get(&STREAM).expect("stream");
+            let (cur, write_offset, next_frame_seq, next_segment_seq) = (
+                s.cur_segment,
+                s.write_offset,
+                s.next_frame_seq,
+                s.pos.next_segment_seq,
+            );
+            let retired: Vec<u64> = s.retired.clone();
+            if write_offset + frame_len as u64 > seg_size {
+                // §5.6: a retired segment is reusable only when no read of
+                // it is still in flight (the per-segment reader count) — a
+                // rename under a reader would yank the file out from under
+                // its open handle. The oldest UNREAD retired segment goes.
+                let consume = retired
+                    .iter()
+                    .find(|seq| inner.readers.get(seq).copied().unwrap_or(0) == 0)
+                    .copied();
+                match consume {
+                    Some(from) => (next_segment_seq, 0u64, next_frame_seq, Roll::Reuse { from, to: next_segment_seq }),
+                    None => (next_segment_seq, 0u64, next_frame_seq, Roll::Fresh),
+                }
+            } else {
+                (cur, write_offset, next_frame_seq, Roll::Stay)
             }
-            (s.cur_segment, s.write_offset, s.next_frame_seq)
         };
+        // 2b. The reuse rename (§5.6) — I/O, no lock held. A rename whose
+        // source has vanished (a crash undid it, or the entry is stale
+        // bookkeeping) is tolerated with a fresh segment; any other
+        // failure fails the frame like a write would.
+        let roll = match roll {
+            Roll::Reuse { from, to } => {
+                let local = self.dev.local();
+                let span = cascade_telemetry::Span::noop();
+                let ctx = OpCtx::new(
+                    cascade_storage_api::TenantContext::for_database(cascade_types::DatabaseId(0)),
+                    &span,
+                );
+                match local
+                    .rename(
+                        &ctx,
+                        &FileName(format!("seg-{STREAM}-{from}")),
+                        &FileName(format!("seg-{STREAM}-{to}")),
+                    )
+                    .await
+                {
+                    Ok(()) => Roll::Reuse { from, to },
+                    Err(e) if e.0.kind() == std::io::ErrorKind::NotFound => Roll::Fresh,
+                    Err(e) => return self.fail_frame(frame_scope_ids.clone(), e).await,
+                }
+            }
+            other => other,
+        };
+
+        // 2c. Compose the frame — the header names the segment the frame
+        // will actually land in (the decision above), never the snapshot.
+        let header = FrameHeader {
+            stream: STREAM,
+            segment_seq: seg_seq,
+            frame_seq,
+            incarnation: st_incarnation,
+            payload_len: 0, // encoder computes
+            extent_count: extents.len() as u32,
+        };
+        let frame_bytes = frame::encode_frame(&header, &extents);
 
         // 3. Write + sync — no lock held.
         let local = self.dev.local();
@@ -576,6 +788,30 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 return self.fail_frame(frame_scope_ids.clone(), e).await;
             }
         };
+        // §4.8: a fresh file's (or a renamed file's new name's) fdatasync
+        // does not persist its directory entry — and an acked frame whose
+        // segment name vanishes on a crash is LOST DATA, the worst kind.
+        // The FIRST frame in any segment (created fresh, or landed here
+        // by the §5.6 reuse rename) syncs the namespace before the write,
+        // so the name is durable before anything that acks into it. (The
+        // `ns_synced_segment` field has tracked this since slice 3; the
+        // sync itself — and the acked-frame loss it prevented on real
+        // devices, which the fake's always-durable namespace could never
+        // surface — lands with the reuse work that depends on it.)
+        let nsync_needed = {
+            let inner = self.inner.lock().expect("store lock");
+            inner
+                .streams
+                .get(&STREAM)
+                .expect("stream")
+                .ns_synced_segment
+                != Some(seg_seq)
+        };
+        if nsync_needed {
+            if let Err(e) = local.sync_namespace().await {
+                return self.fail_frame(frame_scope_ids.clone(), e).await;
+            }
+        }
         let mut frame_buf = cascade_types::AlignedBuf::zeroed(frame_bytes.len());
         frame_buf.as_mut_slice().copy_from_slice(&frame_bytes);
         if let Err(e) = local.write_at(&ctx, f, offset, frame_buf).await {
@@ -585,15 +821,33 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             return self.fail_frame(frame_scope_ids.clone(), e).await;
         }
 
-        // 4. Publish under the lock: durable LSNs, tail cache, index runs.
+        // 4. Publish under the lock: durable LSNs, tail cache, index runs,
+        // and the roll decision (the rename already happened outside the
+        // lock; a Reuse that fell back to Fresh simply rolls fresh).
         {
             let mut inner = self.inner.lock().expect("store lock");
             let s = inner.streams.get_mut(&STREAM).expect("stream");
+            match roll {
+                Roll::Stay => {}
+                Roll::Fresh => {
+                    s.cur_segment = s.pos.next_segment_seq;
+                    s.pos.next_segment_seq += 1;
+                    s.write_offset = 0;
+                }
+                Roll::Reuse { from, to } => {
+                    debug_assert_eq!(to, s.pos.next_segment_seq);
+                    s.cur_segment = to;
+                    s.pos.next_segment_seq = to + 1;
+                    s.write_offset = 0;
+                    s.retired.retain(|&r| r != from);
+                }
+            }
             s.next_frame_seq = frame_seq + 1;
             s.write_offset = offset + frame_bytes.len() as u64;
             if s.ns_synced_segment != Some(seg_seq) {
                 s.ns_synced_segment = Some(seg_seq);
             }
+            let cap = inner.config.cache_cap;
             for (p, ext) in planned.iter().zip(extents.iter()) {
                 if ext.kind != ExtentKind::Records {
                     continue;
@@ -602,6 +856,9 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 if scope.durable < p.durable_to {
                     scope.durable = p.durable_to;
                 }
+                // The frame is durable: its groups are neither staged nor
+                // in flight — the recent-log cache carries them now.
+                scope.in_flight.clear();
                 scope.cache.extend_from_slice(&ext.bytes);
                 // Spans are appended once, at append time, with their
                 // commit ts (§4.4) — a flush-time push would duplicate the
@@ -615,12 +872,18 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 });
                 // Keep cache_from consistent with the cache's reach.
                 scope.cache_from = Lsn(scope.durable.0 - scope.cache.len() as u64);
+                // §5.3: bound the cache. Oldest bytes trim first; the
+                // re-send identity check (§4.3 promise 3) verifies what
+                // was trimmed against the device through the extent
+                // index, so the cap bounds memory — never the law.
+                if scope.cache.len() > cap {
+                    let excess = scope.cache.len() - cap;
+                    scope.cache.drain(..excess);
+                    scope.cache_from = Lsn(scope.cache_from.0 + excess as u64);
+                }
             }
             for s in inner.scopes.values_mut() {
-                let waiters = std::mem::take(&mut s.waiters);
-                for (_, w) in waiters {
-                    w.wake();
-                }
+                s.waiters.wake_all();
             }
         }
         Ok(())
@@ -638,6 +901,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 if let Some(s) = inner.scopes.get_mut(id) {
                     s.failed = true;
                     s.staged.clear();
+                    s.in_flight.clear();
                     s.deficit = 0;
                 }
             }
@@ -648,7 +912,7 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             inner
                 .scopes
                 .values_mut()
-                .flat_map(|s| std::mem::take(&mut s.waiters).into_iter().map(|(_, w)| w))
+                .flat_map(|s| s.waiters.take_all().into_iter().map(|(_, w)| w))
                 .collect()
         };
         for w in waiters {
@@ -710,12 +974,37 @@ async fn write_file<H: BlockHandle + ?Sized>(
 /// first failure — torn (nothing valid after) unless a valid successor
 /// appears at a 4 KiB boundary, which is corruption: synced-then-damaged.
 #[allow(clippy::type_complexity)]
+/// §5.6 detection: segments strictly below the write head that carry no
+/// live extent in any scope's index, and are not already retired. The
+/// caller decides durability (a manifest write) and reader counts.
+fn detect_retired(inner: &Inner) -> Vec<u64> {
+    let Some(s) = inner.streams.get(&STREAM) else {
+        return Vec::new();
+    };
+    let mut live: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for scope in inner.scopes.values() {
+        for r in &scope.runs {
+            if r.segment_seq < s.cur_segment {
+                live.insert(r.segment_seq);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for seq in 0..s.cur_segment {
+        if !live.contains(&seq) && !s.retired.contains(&seq) {
+            out.push(seq);
+        }
+    }
+    out
+}
+
 async fn scan_stream<H: BlockHandle + ?Sized>(
     h: &H,
     ctx: &OpCtx<'_>,
     inner: &mut Inner,
     from: &StreamPosition,
     clean_end: Option<(u64, u64)>,
+    segment_size: u64,
 ) -> Result<(), StoreError> {
     // A failure at a position the clean-shutdown record vouches for is
     // damaged-after-clean: corruption, never a truncatable torn flush.
@@ -874,7 +1163,7 @@ async fn scan_stream<H: BlockHandle + ?Sized>(
             }
             expected_seq += 1;
             offset += padded_total as u64;
-            if offset + PAD as u64 > SEGMENT_SIZE {
+            if offset + PAD as u64 > segment_size {
                 // A full segment: roll; frame_seq continues.
                 seq += 1;
                 offset = 0;
@@ -910,6 +1199,66 @@ async fn scan_stream<H: BlockHandle + ?Sized>(
 
 fn ioe(e: IoError) -> StoreError {
     StoreError::Io(e.0)
+}
+
+/// The overlap path's tail, run under the lock after the cached-durable
+/// region matched (or never existed): compare the staged region, then
+/// finish — pure re-send, or stage the identical suffix.
+fn staged_and_finish(
+    s: &mut ScopeState,
+    start: Lsn,
+    bytes: &[u8],
+    meta: cascade_storage_api::AppendMeta,
+    overlap_end: usize,
+) -> Result<(), StoreError> {
+    // Staged region: [max(start, durable), overlap_end). Each group's
+    // position comes from the group itself: a flush in flight has already
+    // taken the earliest staged groups out of the queue without having
+    // advanced the durable LSN, so the remaining ones do not start at
+    // `durable`, and counting from there would compare a re-send against
+    // the wrong bytes — refusing an identical one, or passing a differing
+    // one.
+    let staged_lo = (start.0.max(s.durable.0)) as usize;
+    if staged_lo < overlap_end {
+        // The accepted-but-unflushed bytes: a flush in flight has moved
+        // its groups out of `staged` without advancing `durable`, so the
+        // comparison reads BOTH queues — in-flight (earlier, at
+        // [durable, flush_end)) and staged (later) — each group's own
+        // position from the group itself, never counted from `durable`.
+        let mut staged_bytes = Vec::with_capacity(overlap_end - staged_lo);
+        for g in s.in_flight.iter().chain(s.staged.iter()) {
+            let g_end = g.end_lsn.0;
+            let g_start = g_end - g.bytes.len() as u64;
+            if (staged_lo as u64) < g_end && g_start < (overlap_end as u64) {
+                let lo = (staged_lo as u64).max(g_start);
+                let hi = (overlap_end as u64).min(g_end);
+                let off = (lo - g_start) as usize;
+                let take = (hi - lo) as usize;
+                staged_bytes.extend_from_slice(&g.bytes[off..off + take]);
+            }
+        }
+        let given = &bytes[..overlap_end - start.0 as usize];
+        if staged_bytes.as_slice() != &given[staged_lo - start.0 as usize..] {
+            return Err(StoreError::Conflict { at: start });
+        }
+    }
+    if start.0 as usize + bytes.len() <= s.appended.0 as usize {
+        return Ok(()); // pure re-send: no further effect
+    }
+    // Identical overlap with an extension: stage the suffix.
+    let suffix_at = s.appended.0 as usize - start.0 as usize;
+    let suffix = &bytes[suffix_at..];
+    s.staged.push_back(PendingGroup {
+        bytes: suffix.to_vec(),
+        end_lsn: Lsn(start.0 + bytes.len() as u64),
+    });
+    s.appended = Lsn(start.0 + bytes.len() as u64);
+    s.spans.push(AppendSpan {
+        start: Lsn(start.0 + suffix_at as u64),
+        len: suffix.len(),
+        max_commit_ts: meta.max_commit_ts,
+    });
+    Ok(())
 }
 
 fn floor_of(s: &ScopeState) -> Lsn {
@@ -1006,53 +1355,83 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 .find(|r| r.lsn_start <= pos && pos < r.lsn_end)
                 .ok_or(StoreError::NotRecordBoundary { at: pos })?
                 .clone();
-            let fname = FileName(format!("seg-{STREAM}-{}", run.segment_seq));
-            let f = local.open(ctx, &fname, false).await.map_err(ioe)?;
-            let head = local
-                .read_at(ctx, f, run.offset, cascade_types::AlignedBuf::zeroed(PAD))
-                .await
-                .map_err(ioe)?;
-            let header = frame::decode_header_only(&head.as_slice()[..FRAME_HEADER_LEN])
-                .map_err(|_| StoreError::Corruption {
-                    what: CorruptionSite::LogFrame { scope, at: Lsn(run.offset) },
-                })?;
-            let total = FRAME_HEADER_LEN + header.payload_len as usize + 4;
-            let padded_total = total + (PAD - total % PAD) % PAD;
-            let mut whole = cascade_types::AlignedBuf::zeroed(padded_total);
-            whole.as_mut_slice()[..PAD].copy_from_slice(&head.as_slice()[..PAD]);
-            if padded_total > PAD {
-                let rest = local
-                    .read_at(
-                        ctx,
-                        f,
-                        run.offset + PAD as u64,
-                        cascade_types::AlignedBuf::zeroed(padded_total - PAD),
-                    )
+            // §5.6: the read holds a per-segment reader count — a reuse
+            // (rename) never touches a segment a reader is inside.
+            {
+                let mut inner = self.inner.lock().expect("store lock");
+                *inner.readers.entry(run.segment_seq).or_insert(0) += 1;
+            }
+            let read = async {
+                let fname = FileName(format!("seg-{STREAM}-{}", run.segment_seq));
+                let f = local.open(ctx, &fname, false).await.map_err(ioe)?;
+                let head = local
+                    .read_at(ctx, f, run.offset, cascade_types::AlignedBuf::zeroed(PAD))
                     .await
                     .map_err(ioe)?;
-                whole.as_mut_slice()[PAD..].copy_from_slice(rest.as_slice());
-            }
-            let decoded = frame::decode_frame(whole.as_slice())
-                .map_err(|_| StoreError::Corruption {
-                    what: CorruptionSite::LogFrame { scope, at: Lsn(run.offset) },
-                })?;
-            // The extent carrying `pos`.
-            let mut found: Option<(usize, Vec<u8>, Lsn)> = None; // payload offset, bytes, start lsn
-            let mut at = FRAME_HEADER_LEN as u64;
-            for ext in &decoded.extents {
-                let elen = ext.bytes.len() as u64;
-                if ext.kind == ExtentKind::Records
-                    && ext.scope == scope
-                    && ext.start_lsn <= pos
-                    && pos < Lsn(ext.start_lsn.0 + elen)
-                {
-                    found = Some((at as usize, ext.bytes.clone(), ext.start_lsn));
-                    break;
+                let header = frame::decode_header_only(&head.as_slice()[..FRAME_HEADER_LEN])
+                    .map_err(|_| StoreError::Corruption {
+                        what: CorruptionSite::LogFrame { scope, at: Lsn(run.offset) },
+                    })?;
+                let total = FRAME_HEADER_LEN + header.payload_len as usize + 4;
+                let padded_total = total + (PAD - total % PAD) % PAD;
+                let mut whole = cascade_types::AlignedBuf::zeroed(padded_total);
+                whole.as_mut_slice()[..PAD].copy_from_slice(&head.as_slice()[..PAD]);
+                if padded_total > PAD {
+                    let rest = local
+                        .read_at(
+                            ctx,
+                            f,
+                            run.offset + PAD as u64,
+                            cascade_types::AlignedBuf::zeroed(padded_total - PAD),
+                        )
+                        .await
+                        .map_err(ioe)?;
+                    whole.as_mut_slice()[PAD..].copy_from_slice(rest.as_slice());
                 }
-                at += 40 + elen;
+                let decoded = frame::decode_frame(whole.as_slice())
+                    .map_err(|_| StoreError::Corruption {
+                        what: CorruptionSite::LogFrame { scope, at: Lsn(run.offset) },
+                    })?;
+                // The extent carrying `pos`.
+                let mut found: Option<(usize, Vec<u8>, Lsn)> = None; // payload offset, bytes, start lsn
+                let mut at = FRAME_HEADER_LEN as u64;
+                for ext in &decoded.extents {
+                    let elen = ext.bytes.len() as u64;
+                    if ext.kind == ExtentKind::Records
+                        && ext.scope == scope
+                        && ext.start_lsn <= pos
+                        && pos < Lsn(ext.start_lsn.0 + elen)
+                    {
+                        found = Some((at as usize, ext.bytes.clone(), ext.start_lsn));
+                        break;
+                    }
+                    at += frame::EXTENT_HEAD_LEN as u64 + elen;
+                }
+                // §5.6's read law: the extent header must match what the
+                // extent index promised (segment, extent start) — a read
+                // that races a reuse, or any index/disk divergence, fails
+                // `Truncated` instead of serving another scope's log.
+                match found {
+                    Some((off, bytes, ext_start))
+                        if header.segment_seq == run.segment_seq
+                            && ext_start == run.lsn_start =>
+                    {
+                        Ok((off, bytes, ext_start))
+                    }
+                    Some(_) | None => Err(StoreError::Truncated { floor: st.floor }),
+                }
             }
-            let (_, bytes, ext_start) =
-                found.ok_or(StoreError::NotRecordBoundary { at: pos })?;
+            .await;
+            {
+                let mut inner = self.inner.lock().expect("store lock");
+                if let Some(c) = inner.readers.get_mut(&run.segment_seq) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        inner.readers.remove(&run.segment_seq);
+                    }
+                }
+            }
+            let (_, bytes, ext_start) = read?;
             let in_extent = (pos.0 - ext_start.0) as usize;
             // Every position must be a record boundary (§4.4 P3); later
             // extents start at group ends, so their walk is trivial.
@@ -1092,6 +1471,11 @@ impl<D: BlockDevice + 'static> LogStore<D> {
     }
 
     async fn flush_until(&self, scope: ScopeId, lsn: Lsn) -> Result<(), StoreError> {
+        // §5.4's production shape: a running background flusher owns the
+        // flushing — waiters park and are woken by the publish; the park
+        // latency is the window (the group-commit delay). The flag never
+        // clears (a flusher dies only with the store itself).
+        let background = self.flusher_running.load(Ordering::Acquire);
         loop {
             {
                 let inner = self.inner.lock().expect("store lock");
@@ -1110,8 +1494,12 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                 let inner = self.inner.lock().expect("store lock");
                 inner.scopes.get(&scope).map(|s| s.durable).unwrap_or(Lsn(0))
             };
-            // Waiting is what triggers a flush (§4.3).
-            self.flush_some().await?;
+            if !background {
+                // Waiting is what triggers a flush (§4.3). With a
+                // background flusher this would race it for nothing —
+                // the flusher's window IS the latency bound.
+                self.flush_some().await?;
+            }
             let (after, appended) = {
                 let inner = self.inner.lock().expect("store lock");
                 (
@@ -1131,8 +1519,8 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                     return Err(StoreError::Gap { expected: appended });
                 }
                 // No progress and no failure: the request reaches past
-                // everything staged — park until another task's flush
-                // wakes us (a single-task suite never reaches here).
+                // everything staged — park until a flush publishes (a
+                // background flusher's, or another task's inline one).
                 futures_lite::future::poll_fn(|cx| {
                     let mut inner = self.inner.lock().expect("store lock");
                     if let Some(s) = inner.scopes.get_mut(&scope) {
@@ -1144,17 +1532,20 @@ impl<D: BlockDevice + 'static> LogStore<D> {
                         if s.durable >= lsn {
                             return Poll::Ready(());
                         }
-                        // This waiter's own bytes are still staged — it
-                        // must flush again rather than sleep: the flush
-                        // it lost the leadership race for may have
-                        // snapshotted before its append, and every other
-                        // flusher on this scope may be on its way out.
-                        // Sleeping here is how a writer parks forever
-                        // once the other writers stop.
-                        if !s.staged.is_empty() {
+                        // This waiter's own bytes are still staged —
+                        // without a background flusher it must flush
+                        // again rather than sleep: the flush it lost the
+                        // leadership race for may have snapshotted before
+                        // its append, and every other flusher on this
+                        // scope may be on its way out. Sleeping here is
+                        // how a writer parks forever once the other
+                        // writers stop. WITH a background flusher the
+                        // staged bytes are covered within the window —
+                        // the publish wakes us — so sleeping is correct.
+                        if !background && !s.staged.is_empty() {
                             return Poll::Ready(());
                         }
-                        s.waiters.push((lsn, cx.waker().clone()));
+                        s.waiters.register(lsn, cx.waker().clone());
                     } else {
                         return Poll::Ready(());
                     }
@@ -1230,7 +1621,7 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
 
     fn append<'a>(
         &'a self,
-        _ctx: &'a OpCtx<'_>,
+        ctx: &'a OpCtx<'_>,
         scope: ScopeId,
         epoch: Epoch,
         start: Lsn,
@@ -1238,98 +1629,161 @@ impl<D: BlockDevice + 'static> LogSink for LogStore<D> {
         meta: cascade_storage_api::AppendMeta,
     ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let mut inner = self.inner.lock().expect("store lock");
-            let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
-            if s.dropped {
-                return Err(StoreError::Fenced { current: s.epoch });
+            enum Step {
+                /// Everything decided under the lock; the value is the
+                /// append's answer.
+                Done(Result<(), StoreError>),
+                /// A durable region the cache no longer covers: verify it
+                /// against the device (the extent index locates it, §5.5),
+                /// then restart the decision.
+                Verify {
+                    from: Lsn,
+                    expected: Vec<u8>,
+                    view: ReadView,
+                },
             }
-            if s.failed {
-                return Err(StoreError::Failed { scope });
-            }
-            if epoch < s.epoch {
-                return Err(StoreError::Fenced { current: s.epoch });
-            }
-            // The epoch check happened before anything else mutable — a
-            // re-send from a fenced epoch fails Fenced, not Conflict.
-            check_framing(bytes, start, epoch)?;
-            let len = bytes.len();
-            if start > s.appended {
-                return Err(StoreError::Gap { expected: s.appended });
-            }
-            if start < s.appended {
-                // Overlap: identical bytes only (§4.3 promise 3), against
-                // the recent tail (§5.3) for durable bytes and the staged
-                // queue for accepted-but-unflushed ones.
-                let overlap_end = (start.0 as usize + len).min(s.appended.0 as usize);
-                let given = &bytes[..overlap_end - start.0 as usize];
-                // Durable region: [max(start, cache_from), min(overlap_end, durable)).
-                let durable_lo = start.0.max(s.cache_from.0) as usize;
-                let durable_hi = overlap_end.min(s.durable.0 as usize);
-                if durable_lo < durable_hi {
-                    let cache_off = durable_lo - s.cache_from.0 as usize;
-                    let cached = &s.cache[cache_off..cache_off + (durable_hi - durable_lo)];
-                    let given_slice = &given[durable_lo - start.0 as usize..durable_hi - start.0 as usize];
-                    if cached != given_slice {
-                        return Err(StoreError::Conflict { at: start });
-                    }
-                }
-                // Staged region: [max(start, durable), overlap_end). Each
-                // group's position comes from the group itself: a flush in
-                // flight has already taken the earliest staged groups out
-                // of the queue without having advanced the durable LSN, so
-                // the remaining ones do not start at `durable`, and
-                // counting from there would compare a re-send against the
-                // wrong bytes — refusing an identical one, or passing a
-                // differing one.
-                let staged_lo = (start.0.max(s.durable.0)) as usize;
-                if staged_lo < overlap_end {
-                    let mut staged_bytes = Vec::with_capacity(overlap_end - staged_lo);
-                    for g in &s.staged {
-                        let g_end = g.end_lsn.0;
-                        let g_start = g_end - g.bytes.len() as u64;
-                        if (staged_lo as u64) < g_end && g_start < (overlap_end as u64) {
-                            let lo = (staged_lo as u64).max(g_start);
-                            let hi = (overlap_end as u64).min(g_end);
-                            let off = (lo - g_start) as usize;
-                            let take = (hi - lo) as usize;
-                            staged_bytes.extend_from_slice(&g.bytes[off..off + take]);
+            // Durable ranges already verified against the device in an
+            // earlier pass of this append. Durable bytes never change on
+            // disk, so a verdict survives the unlock/re-lock that the
+            // verification needs.
+            let mut verified: Vec<(u64, u64)> = Vec::new();
+            loop {
+                let step = {
+                    let mut inner = self.inner.lock().expect("store lock");
+                    let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
+                    if s.dropped {
+                        Step::Done(Err(StoreError::Fenced { current: s.epoch }))
+                    } else if s.failed {
+                        Step::Done(Err(StoreError::Failed { scope }))
+                    } else if epoch < s.epoch {
+                        // The epoch check happens before anything else
+                        // mutable — a re-send from a fenced epoch fails
+                        // Fenced, not Conflict.
+                        Step::Done(Err(StoreError::Fenced { current: s.epoch }))
+                    } else if let Err(e) = check_framing(bytes, start, epoch) {
+                        Step::Done(Err(e))
+                    } else if start > s.appended {
+                        Step::Done(Err(StoreError::Gap { expected: s.appended }))
+                    } else if start < s.appended {
+                        // Overlap: identical bytes only (§4.3 promise 3) —
+                        // against the recent tail (§5.3) for cached durable
+                        // bytes, against the DEVICE for trimmed durable
+                        // bytes (the cache is a pure optimization: the cap
+                        // bounds memory, never the law), and against the
+                        // staged queue for accepted-but-unflushed ones.
+                        let overlap_end = (start.0 as usize + bytes.len()).min(s.appended.0 as usize);
+                        // The durable part of the overlap the cache no
+                        // longer holds: below cache_from, minus what an
+                        // earlier pass already verified.
+                        let evict_hi = overlap_end
+                            .min(s.durable.0 as usize)
+                            .min(s.cache_from.0 as usize);
+                        let mut evict: Vec<(u64, u64)> = Vec::new();
+                        let mut lo = start.0;
+                        while (lo as usize) < evict_hi {
+                            if let Some((_, vhi)) =
+                                verified.iter().find(|(vlo, vhi)| *vlo <= lo && lo < *vhi)
+                            {
+                                lo = *vhi;
+                                continue;
+                            }
+                            let next_verified = verified
+                                .iter()
+                                .filter(|(vlo, _)| *vlo > lo)
+                                .map(|(vlo, _)| *vlo)
+                                .min()
+                                .unwrap_or(evict_hi as u64);
+                            let hi = next_verified.min(evict_hi as u64);
+                            evict.push((lo, hi));
+                            lo = hi;
                         }
+                        if let Some(&(elo, ehi)) = evict.first() {
+                            // Verify OUTSIDE the lock (device I/O must
+                            // never hold the state mutex), then restart the
+                            // decision. One piece per pass; the rest
+                            // re-classify on the next ones, skipping the
+                            // verified prefix.
+                            let view = s.view(Lsn(elo));
+                            let (elo_us, ehi_us) = (elo as usize, ehi as usize);
+                            Step::Verify {
+                                from: Lsn(elo),
+                                expected: bytes[elo_us - start.0 as usize..ehi_us - start.0 as usize]
+                                    .to_vec(),
+                                view,
+                            }
+                        } else {
+                            // Cached durable region:
+                            // [max(start, cache_from), min(overlap_end, durable)).
+                            let durable_lo = start.0.max(s.cache_from.0) as usize;
+                            let durable_hi = overlap_end.min(s.durable.0 as usize);
+                            if durable_lo < durable_hi {
+                                let cache_off = durable_lo - s.cache_from.0 as usize;
+                                let cached =
+                                    &s.cache[cache_off..cache_off + (durable_hi - durable_lo)];
+                                let given = &bytes[..overlap_end - start.0 as usize];
+                                let given_slice = &given
+                                    [durable_lo - start.0 as usize..durable_hi - start.0 as usize];
+                                if cached != given_slice {
+                                    Step::Done(Err(StoreError::Conflict { at: start }))
+                                } else {
+                                    Step::Done(staged_and_finish(
+                                        s, start, bytes, meta, overlap_end,
+                                    ))
+                                }
+                            } else {
+                                Step::Done(staged_and_finish(
+                                    s, start, bytes, meta, overlap_end,
+                                ))
+                            }
+                        }
+                    } else {
+                        // Fresh append: stage as one group (S16 — the
+                        // planner never splits it).
+                        s.staged.push_back(PendingGroup {
+                            bytes: bytes.to_vec(),
+                            end_lsn: Lsn(start.0 + bytes.len() as u64),
+                        });
+                        s.appended = Lsn(start.0 + bytes.len() as u64);
+                        s.spans.push(AppendSpan {
+                            start,
+                            len: bytes.len(),
+                            max_commit_ts: meta.max_commit_ts,
+                        });
+                        Step::Done(Ok(()))
                     }
-                    if staged_bytes.as_slice() != &given[staged_lo - start.0 as usize..] {
-                        return Err(StoreError::Conflict { at: start });
+                };
+                match step {
+                    Step::Done(r) => return r,
+                    Step::Verify { from, expected, view } => {
+                        let chunk = match self.serve(scope, &view, from, expected.len(), ctx).await
+                        {
+                            Ok(c) => c,
+                            // A re-send that does not line up with the log
+                            // cannot be proven identical: conflict, not a
+                            // boundary complaint — and not `Truncated`
+                            // either (the runs may be pruned below the
+                            // re-send's start): §4.3 promise 3 admits Ok
+                            // or Conflict for a re-send, nothing else.
+                            Err(StoreError::NotRecordBoundary { .. })
+                            | Err(StoreError::Truncated { .. }) => {
+                                return Err(StoreError::Conflict { at: start });
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        // serve() ends chunks at whole-record boundaries —
+                        // it may overshoot `max_bytes` (the chunk is "about"
+                        // the request, §5.5), so the compared region is the
+                        // requested PREFIX.
+                        if chunk.start != from
+                            || chunk.bytes.len() < expected.len()
+                            || chunk.bytes.as_slice()[..expected.len()] != *expected.as_slice()
+                        {
+                            return Err(StoreError::Conflict { at: start });
+                        }
+                        verified.push((from.0, from.0 + expected.len() as u64));
                     }
                 }
-                if start.0 as usize + len <= s.appended.0 as usize {
-                    return Ok(()); // pure re-send: no further effect
-                }
-                // Identical overlap with an extension: stage the suffix.
-                let suffix_at = s.appended.0 as usize - start.0 as usize;
-                let suffix = &bytes[suffix_at..];
-                s.staged.push_back(PendingGroup {
-                    bytes: suffix.to_vec(),
-                    end_lsn: Lsn(start.0 + len as u64),
-                });
-                s.appended = Lsn(start.0 + len as u64);
-                s.spans.push(AppendSpan {
-                    start: Lsn(start.0 + suffix_at as u64),
-                    len: suffix.len(),
-                    max_commit_ts: meta.max_commit_ts,
-                });
-                return Ok(());
             }
-            // Fresh append: stage as one group (S16 — the planner never
-            // splits it).
-            s.staged.push_back(PendingGroup {
-                bytes: bytes.to_vec(),
-                end_lsn: Lsn(start.0 + len as u64),
-            });
-            s.appended = Lsn(start.0 + len as u64);
-            s.spans.push(AppendSpan {
-                start,
-                len,
-                max_commit_ts: meta.max_commit_ts,
-            });
-            Ok(())
         })
     }
 
@@ -1370,6 +1824,41 @@ impl<D: BlockDevice + 'static> LogStore<D> {
             .get(&scope)
             .map(|s| s.appended)
             .ok_or(StoreError::UnknownScope(scope))
+    }
+
+    /// The recent-log cache's oldest covered byte (§5.3 diagnostic):
+    /// durable bytes below this were trimmed; the re-send identity check
+    /// verifies them against the device. Always ≤ the durable LSN.
+    pub fn recent_cache_from(&self, scope: ScopeId) -> Result<Lsn, StoreError> {
+        let inner = self.inner.lock().expect("store lock");
+        inner
+            .scopes
+            .get(&scope)
+            .map(|s| s.cache_from)
+            .ok_or(StoreError::UnknownScope(scope))
+    }
+
+    /// Frames written to the shared stream so far (§5.4 diagnostic): the
+    /// group-commit tests read the delta across a window.
+    pub fn frames_written(&self) -> u64 {
+        let inner = self.inner.lock().expect("store lock");
+        inner
+            .streams
+            .get(&STREAM)
+            .map(|s| s.next_frame_seq)
+            .unwrap_or(0)
+    }
+
+    /// Segments currently retired (§5.6 diagnostic): every extent below
+    /// the retained floor, a durable manifest no longer referencing
+    /// them, reusable at the next roll.
+    pub fn retired_segments(&self) -> Vec<u64> {
+        let inner = self.inner.lock().expect("store lock");
+        inner
+            .streams
+            .get(&STREAM)
+            .map(|s| s.retired.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -1417,17 +1906,46 @@ impl<D: BlockDevice + 'static> LogSource for LogStore<D> {
         lsn: Lsn,
     ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let mut inner = self.inner.lock().expect("store lock");
-            let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
-            // The floor never regresses: a holder's value only moves
-            // forward, a new holder registers at or above it (§4.4 P4).
-            // It also never passes the durable LSN: a holder claiming not
-            // to need log it does not have yet is a lie that would make
-            // every read at the durable point fail Truncated — and strand
-            // a subscription parked there, since nothing new would lower
-            // the floor back under it.
-            let clamped = lsn.min(s.durable).max(floor_of(s));
-            s.holders.insert(holder, clamped);
+            let pruned = {
+                let mut inner = self.inner.lock().expect("store lock");
+                let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
+                // The floor never regresses: a holder's value only moves
+                // forward, a new holder registers at or above it (§4.4 P4).
+                // It also never passes the durable LSN: a holder claiming not
+                // to need log it does not have yet is a lie that would make
+                // every read at the durable point fail Truncated — and strand
+                // a subscription parked there, since nothing new would lower
+                // the floor back under it.
+                let clamped = lsn.min(s.durable).max(floor_of(s));
+                s.holders.insert(holder, clamped);
+                // §5.6: the index prunes wholly-retired runs (reads below
+                // the floor are Truncated anyway) — the pruning is what
+                // makes a segment's extent count reach zero. The spans
+                // (the time index) are NOT pruned: `append_before_time`
+                // needs them to answer Truncated, not a silent log end.
+                let new_floor = floor_of(s);
+                let before = s.runs.len();
+                s.runs.retain(|r| r.lsn_end > new_floor);
+                before != s.runs.len()
+            };
+            if !pruned {
+                return Ok(());
+            }
+            // Newly-retired segments need the durability precondition
+            // before reuse may touch them (§5.6): a durable manifest that
+            // no longer references them. The manifest written here also
+            // dir-syncs (§4.8), which is what makes any earlier segment
+            // creations durable.
+            let newly = {
+                let mut inner = self.inner.lock().expect("store lock");
+                let newly = detect_retired(&inner);
+                let s = inner.streams.get_mut(&STREAM).expect("stream");
+                s.retired.extend(newly.iter().copied());
+                newly
+            };
+            if !newly.is_empty() {
+                self.write_manifest().await?;
+            }
             Ok(())
         })
     }
@@ -1576,7 +2094,7 @@ impl<D: BlockDevice + 'static> LogSubscription for StoreSubscription<D> {
                         if self.pos < s.durable {
                             return Poll::Ready(());
                         }
-                        s.waiters.push((self.pos, cx.waker().clone()));
+                        s.waiters.register(self.pos, cx.waker().clone());
                     } else {
                         // The scope is gone: report it through the loop.
                         return Poll::Ready(());
@@ -1641,10 +2159,7 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
                 let s = inner.scopes.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
                 // Fence every epoch at once.
                 s.epoch = Epoch(u64::MAX);
-                let waiters = std::mem::take(&mut s.waiters);
-                for (_, w) in waiters {
-                    w.wake();
-                }
+                s.waiters.wake_all();
                 if s.holders.is_empty() {
                     inner.scopes.remove(&scope);
                 } else {
@@ -1662,5 +2177,71 @@ impl<D: BlockDevice + 'static> LogScopes for LogStore<D> {
             self.write_manifest().await?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drr::PendingGroup;
+
+    /// The in-flight re-send law (§4.3 promise 3): a retry that lands on
+    /// a region a flush has taken into I/O — groups moved out of `staged`
+    /// into `in_flight`, `durable` not yet advanced — is verifiable as
+    /// identical, not refused as Conflict. (The concurrency window this
+    /// exercises cannot be hit from an external test: the fake device
+    /// completes a flush inline.)
+    #[test]
+    fn a_resend_over_an_in_flight_flush_is_compared_against_it() {
+        let mut s = ScopeState {
+            durable: Lsn(100),
+            appended: Lsn(200),
+            in_flight: vec![PendingGroup {
+                bytes: vec![0xAA; 100],
+                end_lsn: Lsn(200),
+            }],
+            ..ScopeState::default()
+        };
+
+        // Identical re-send over the in-flight region: accepted.
+        let ok = staged_and_finish(&mut s, Lsn(100), &[0xAA; 100], meta_none(), 100);
+        assert!(ok.is_ok(), "identical re-send over in-flight: {ok:?}");
+        assert_eq!(s.appended, Lsn(200), "pure re-send: nothing re-staged");
+
+        // Differing re-send over the same region: Conflict.
+        let mut forged = vec![0xAA; 50];
+        forged.extend_from_slice(&[0xBB; 50]);
+        assert!(matches!(
+            staged_and_finish(&mut s, Lsn(100), &forged, meta_none(), 200),
+            Err(StoreError::Conflict { at: Lsn(100) })
+        ));
+
+        // In-flight + staged, split across the two queues: the comparison
+        // reads both. [100, 250) with in-flight [100, 200) and staged
+        // [200, 250): identical is accepted, a forged staged byte is not.
+        s.in_flight = vec![PendingGroup {
+            bytes: vec![0xAA; 100],
+            end_lsn: Lsn(200),
+        }];
+        s.staged = std::collections::VecDeque::from([PendingGroup {
+            bytes: vec![0xCC; 50],
+            end_lsn: Lsn(250),
+        }]);
+        let _ = &s;
+        let mut whole = vec![0xAA; 100];
+        whole.extend_from_slice(&[0xCC; 50]);
+        assert!(staged_and_finish(&mut s, Lsn(100), &whole, meta_none(), 250).is_ok());
+        whole[120] ^= 0xFF;
+        assert!(matches!(
+            staged_and_finish(&mut s, Lsn(100), &whole, meta_none(), 250),
+            Err(StoreError::Conflict { .. })
+        ));
+    }
+
+    fn meta_none() -> cascade_storage_api::AppendMeta {
+        cascade_storage_api::AppendMeta {
+            max_commit_ts: None,
+            writer_durable: Lsn(0),
+        }
     }
 }

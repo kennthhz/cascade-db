@@ -273,12 +273,17 @@ fn readers_a_flusher_and_ingest_share_one_store() {
     // Run until the readers and the flusher have done their share against
     // the writer — and the writer has actually written: on an empty scope
     // a reader's miss is nearly free, so reads can hit their quota before
-    // the writer thread has run its first iteration. Stopping at once if
-    // any path reports a failure.
+    // the writer thread has run its first iteration. The writer's bound
+    // here (200) must sit WELL above the post-join progress assert (100):
+    // the writer stops only when it OBSERVES the stop flag, and the gap
+    // between its position at stop time and the assert is real margin,
+    // not scheduling luck (the 50/100 pair failed on a fast idle box —
+    // the writer observed the stop at ~53). Stopping at once if any path
+    // reports a failure.
     let mut failure = None;
     while reads.load(Ordering::Relaxed) < NEED_READS
         || flushes.load(Ordering::Relaxed) < NEED_FLUSHES
-        || progress[WRITER].load(Ordering::Relaxed) < 50
+        || progress[WRITER].load(Ordering::Relaxed) < 200
     {
         if let Ok(message) = heard.try_recv() {
             failure = Some(message);
