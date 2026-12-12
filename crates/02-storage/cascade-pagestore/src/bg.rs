@@ -219,6 +219,11 @@ pub(crate) struct BgShared {
     /// Set by the store's `Drop`; a task that sees it drops its state
     /// and returns.
     pub(crate) shutdown: AtomicBool,
+    /// Bumped (after `scopes_gen`) by every attach and detach: the
+    /// scheduler's park checks it under its waker lock, so a scope-set
+    /// change that lands between the loop's reconcile and the park is
+    /// never missed (M4) — `wake_sched` alone finds no waker then.
+    pub(crate) gen_bumps: AtomicU64,
     /// The scheduler's park waker and the materializer's. `None` while
     /// the task is not parked; the park's check-and-register happens
     /// under the same lock the waker is taken from — the barrier that
@@ -267,6 +272,7 @@ impl BgShared {
     pub(crate) fn new(cfg: BgConfig) -> Self {
         BgShared {
             shutdown: AtomicBool::new(false),
+            gen_bumps: AtomicU64::new(0),
             sched_waker: Mutex::new(None),
             mat_waker: Mutex::new(None),
             ready: Mutex::new(ReadyQueue::default()),
@@ -508,6 +514,9 @@ pub(crate) async fn scheduler_task<D: BlockDevice + 'static, P: RedoPlan + 'stat
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
+        // Read BEFORE the generation below: a bump after this read is
+        // either seen by the reconcile or makes the park return.
+        let seen_bumps = shared.gen_bumps.load(Ordering::Acquire);
         let Some(store) = store.upgrade() else {
             break; // the store is gone; so is this task (§8.2)
         };
@@ -563,7 +572,24 @@ pub(crate) async fn scheduler_task<D: BlockDevice + 'static, P: RedoPlan + 'stat
         if let Some(at) = next_backoff {
             let now = rt.now();
             if at > now {
-                rt.sleep(at - now).await;
+                // The backoff timer must not stall every OTHER scope (M5):
+                // sleep until the deadline OR a park wake, whichever first.
+                let mut timer = rt.sleep(at - now);
+                std::future::poll_fn(|cx| {
+                    if timer.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                    let mut w = lock(&shared.sched_waker);
+                    if shared.shutdown.load(Ordering::Acquire)
+                        || !shared.ready_is_empty()
+                        || shared.gen_bumps.load(Ordering::Acquire) != seen_bumps
+                    {
+                        return Poll::Ready(());
+                    }
+                    *w = Some(cx.waker().clone());
+                    Poll::Pending
+                })
+                .await;
             }
             let now = rt.now();
             let due: Vec<ScopeId> = slots
@@ -584,7 +610,10 @@ pub(crate) async fn scheduler_task<D: BlockDevice + 'static, P: RedoPlan + 'stat
         // lost wakeup.
         std::future::poll_fn(|cx| {
             let mut w = lock(&shared.sched_waker);
-            if shared.shutdown.load(Ordering::Acquire) || !shared.ready_is_empty() {
+            if shared.shutdown.load(Ordering::Acquire)
+                || !shared.ready_is_empty()
+                || shared.gen_bumps.load(Ordering::Acquire) != seen_bumps
+            {
                 return Poll::Ready(());
             }
             *w = Some(cx.waker().clone());
@@ -710,6 +739,7 @@ fn start_step<D: BlockDevice + 'static, P: RedoPlan + 'static>(
     if let Some(s) = st.scopes.get_mut(&scope) {
         s.subscribed = true;
     }
+    drop(st);
     shared.stats.steps.fetch_add(1, Ordering::Relaxed);
     // The fresh step must be POLLED to park on the log (or serve the
     // chunk already durable): queue the scope — the next drain pop polls
@@ -884,7 +914,30 @@ pub(crate) async fn materializer_task<D: BlockDevice + 'static, P: RedoPlan + 's
             let wait = store.materialize_park(&cfg, rt.now());
             drop(store);
             match wait {
-                Some(dur) => rt.sleep(dur).await,
+                // The timed park wakes early on `wake_mat` too (M6): an
+                // urgent pause must not wait out an advance deadline of up
+                // to `advance_interval`. Any wake re-runs the pick.
+                Some(dur) => {
+                    let mut timer = rt.sleep(dur);
+                    let mut registered = false;
+                    std::future::poll_fn(|cx| {
+                        if timer.as_mut().poll(cx).is_ready() || registered {
+                            return Poll::Ready(());
+                        }
+                        let mut w = lock(&shared.mat_waker);
+                        if shared.shutdown.load(Ordering::Acquire) {
+                            return Poll::Ready(());
+                        }
+                        let urgent = !lock(&shared.urgent).is_empty();
+                        if urgent {
+                            return Poll::Ready(());
+                        }
+                        *w = Some(cx.waker().clone());
+                        registered = true;
+                        Poll::Pending
+                    })
+                    .await;
+                }
                 None => {
                     // Park with no timer (C8). The decision to park and
                     // the registration are ONE step under the waker's

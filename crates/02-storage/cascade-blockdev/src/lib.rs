@@ -51,6 +51,12 @@ fn io(e: impl std::fmt::Display) -> IoError {
 /// `DmaFile` cache.
 pub struct GlommioBlockDevice {
     root: PathBuf,
+    /// Files whose sync failed (S19), shared by every handle and core of
+    /// this device: the contract says every LATER operation on such a
+    /// file fails, and both stores take a fresh `local()` handle per
+    /// operation — a per-handle record was forgotten on the next call.
+    /// Cleared only by removing the file, or by a rename that replaces it.
+    poisoned: std::sync::Arc<std::sync::Mutex<HashSet<FileName>>>,
 }
 
 thread_local! {
@@ -99,7 +105,17 @@ impl GlommioBlockDevice {
     /// A device over `root`. The directory is created lazily on first
     /// `open(create = true)`, like `StorageManager::mount` did.
     pub fn new(root: PathBuf) -> Self {
-        GlommioBlockDevice { root }
+        GlommioBlockDevice {
+            root,
+            poisoned: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
+        }
+    }
+
+    fn is_poisoned(&self, name: &FileName) -> bool {
+        self.poisoned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name)
     }
 
     fn path_of(&self, name: &FileName) -> PathBuf {
@@ -123,6 +139,7 @@ impl GlommioBlockDevice {
     fn clone_shallow(&self) -> GlommioBlockDevice {
         GlommioBlockDevice {
             root: self.root.clone(),
+            poisoned: std::sync::Arc::clone(&self.poisoned),
         }
     }
 }
@@ -162,7 +179,12 @@ impl GlommioHandle {
     }
 
     fn check_poisoned(&self, f: FileId) -> Result<(), IoError> {
-        if self.poisoned.borrow().contains(&f) {
+        let device_wide = self
+            .ids
+            .borrow()
+            .get(&f)
+            .is_some_and(|name| self.dev.is_poisoned(name));
+        if device_wide || self.poisoned.borrow().contains(&f) {
             return Err(IoError(std::io::Error::other(
                 "file failed a sync; contents since the last successful sync are unknown (S19)",
             )));
@@ -352,6 +374,13 @@ impl BlockHandle for GlommioHandle {
                     // contents unknown, every later op refuses, retrying
                     // proves nothing.
                     self.poisoned.borrow_mut().insert(f);
+                    if let Some(name) = self.ids.borrow().get(&f).cloned() {
+                        self.dev
+                            .poisoned
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(name);
+                    }
                     Err(e)
                 }
             }
@@ -433,6 +462,13 @@ impl BlockHandle for GlommioHandle {
             self.ids
                 .borrow_mut()
                 .retain(|_, n| *n != name);
+            // A removed file's poison goes with it: a new file by that
+            // name has no unknown contents.
+            self.dev
+                .poisoned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&name);
             Ok(())
         })
     }
@@ -448,6 +484,16 @@ impl BlockHandle for GlommioHandle {
             // Atomic on the same filesystem (§4.8): the manifest replace
             // order rides write → sync → rename → sync_namespace.
             std::fs::rename(self.dev.path_of(&from), self.dev.path_of(&to)).map_err(io)?;
+            {
+                // The poison follows the file: `to` is now `from`'s
+                // contents, and `from` no longer exists.
+                let mut p = self.dev.poisoned.lock().unwrap_or_else(|e| e.into_inner());
+                let was = p.remove(&from);
+                p.remove(&to);
+                if was {
+                    p.insert(to.clone());
+                }
+            }
             {
                 let mut ids = self.ids.borrow_mut();
                 ids.retain(|_, n| *n != to);

@@ -87,11 +87,16 @@ impl MemBlockDevice {
     /// Crash at a cut point chosen by `seed`: for every file, keep each
     /// unsynced 4 KiB block with probability one half, discard the rest,
     /// then fold the survivors into the disk image. Synced blocks always
-    /// survive (§4.8 crash semantics).
+    /// survive (§4.8 crash semantics). A crash is also a restart: a file
+    /// poisoned by a failed sync (S19) reads again afterwards — its
+    /// contents are exactly its synced image, since the failed sync
+    /// already forgot its unsynced blocks — because the poison is the
+    /// dead process's knowledge, not the disk's.
     pub fn crash(&self, seed: u64) {
         let mut inner = self.inner.lock().expect("device lock");
         let mut rng = Rng(seed | 1);
         for st in inner.files.values_mut() {
+            st.poisoned = false;
             if let Some(unsynced) = st.unsynced.take() {
                 for (idx, block) in unsynced {
                     if rng.next() & 1 == 0 {
