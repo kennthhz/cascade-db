@@ -34,6 +34,7 @@ members = [
     "crates/07-sql/cascade-plpgsql",
     # 08-wire
     "crates/08-wire/cascade-pgwire",
+    "crates/08-wire/cascade-session",
     # 09-runtime
     "crates/09-runtime/cascade-runtime",
     "crates/09-runtime/cascade-tenant",
