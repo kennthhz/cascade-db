@@ -34,6 +34,7 @@ pub mod tierc;
 pub mod topology;
 pub mod txnmgr;
 pub mod walhome;
+pub mod wire_adapter;
 
 pub use accept::{AcceptLoop, AcceptStats, AcceptedConn};
 pub use arena::{ReactorArena, ARENA_RESERVE_BYTES};

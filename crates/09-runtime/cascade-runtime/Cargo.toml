@@ -22,6 +22,8 @@ cascade-logstore   = { workspace = true }
 cascade-blockdev   = { workspace = true }
 cascade-bpm       = { workspace = true }
 cascade-pg-parser = { workspace = true }
+cascade-pgwire    = { path = "../../08-wire/cascade-pgwire" }
+cascade-session   = { path = "../../08-wire/cascade-session" }
 
 libc        = { workspace = true }
 glommio      = { workspace = true }

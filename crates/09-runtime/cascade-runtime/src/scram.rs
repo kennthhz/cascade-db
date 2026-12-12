@@ -57,8 +57,8 @@ fn pbkdf2_sha256(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
 pub struct ScramVerifier {
     pub iters: u32,
     pub salt: Vec<u8>,
-    stored_key: [u8; 32],
-    server_key: [u8; 32],
+    pub(crate) stored_key: [u8; 32],
+    pub(crate) server_key: [u8; 32],
 }
 
 impl ScramVerifier {
