@@ -75,6 +75,24 @@ pub const TYPE_HLC_HIGH_WATER: u8 = 7;
 pub const TYPE_BULK_LOAD: u8 = 8;
 /// §17 non-logged path — payload shape lands with that feature. Reserved.
 pub const TYPE_UNLOGGED_MARKER: u8 = 9;
+/// Type 10 (HEAP_INSERT_V2): the heap insert that names its page and slot
+/// (heap H8, "the switch"). Payload
+/// `[segment u32][page_no u32][slot u16][cell bytes verbatim]`.
+pub const TYPE_HEAP_INSERT_V2: u8 = 10;
+/// Type 11 (HEAP_STAMP_DELETER): the deleter stamp of delete, update and
+/// an exclusive row lock. Payload
+/// `[segment u32][page_no u32][slot u16][xmax u64][next_flags u16][clear_next u8]`.
+pub const TYPE_HEAP_STAMP_DELETER: u8 = 11;
+/// Type 12 (HEAP_RELINK): the chain pointer of a HOT or cross-page update,
+/// preserving the next word's lock flags. Payload
+/// `[segment u32][page_no u32][slot u16][next u64]`.
+pub const TYPE_HEAP_RELINK: u8 = 12;
+/// Type 13 (HEAP_PRUNE): prune verdicts, never a watermark " replay has
+/// no status table (heap "9, page D2). Payload per `encode_heap_prune`.
+pub const TYPE_HEAP_PRUNE: u8 = 13;
+/// Type 14 (HEAP_SLOT_FREE): vacuum frees a slot after its index cleanup.
+/// Payload `[segment u32][page_no u32][slot u16]`.
+pub const TYPE_HEAP_SLOT_FREE: u8 = 14;
 
 /// A decoded WAL record — WP1 F3's type table. `BeginTxn`/`CommitTxn`/
 /// `AbortTxn`/`HeapInsert` are the debug slice's records; `LegacyInsert`
@@ -139,6 +157,56 @@ pub enum WalRecord {
     BulkLoad,
     /// §17 non-logged path (reserved).
     UnloggedMarker,
+    /// Type 10 (HEAP_INSERT_V2, heap H8): the heap insert that names its
+    /// page and slot " replay reproduces the leader's layout exactly. The
+    /// cell is verbatim, as for type 5.
+    HeapInsertV2 {
+        xid: u64,
+        segment: SegmentId,
+        page_no: u32,
+        slot: u16,
+        cell: Vec<u8>,
+    },
+    /// Type 11 (HEAP_STAMP_DELETER): delete, update and an exclusive row
+    /// lock stamp the version's deleter word; `next_flags` carries the
+    /// next word's flag bits, and `clear_next` also zeroes the pointer
+    /// and `HEAP_ONLY` (a pure delete).
+    HeapStampDeleter {
+        xid: u64,
+        segment: SegmentId,
+        page_no: u32,
+        slot: u16,
+        xmax: u64,
+        next_flags: u16,
+        clear_next: bool,
+    },
+    /// Type 12 (HEAP_RELINK): the chain pointer and `HEAP_ONLY` bit of a
+    /// HOT or cross-page update, preserving the lock flags.
+    HeapRelink {
+        xid: u64,
+        segment: SegmentId,
+        page_no: u32,
+        slot: u16,
+        next: u64,
+    },
+    /// Type 13 (HEAP_PRUNE): prune verdicts " free slots, redirect pairs
+    /// (root, newest surviving), chain relinks (slot, raw next word).
+    HeapPrune {
+        xid: u64,
+        segment: SegmentId,
+        page_no: u32,
+        free: Vec<u16>,
+        redirects: Vec<(u16, u16)>,
+        relink: Vec<(u16, u64)>,
+    },
+    /// Type 14 (HEAP_SLOT_FREE): vacuum frees a slot after its index
+    /// cleanup.
+    HeapSlotFree {
+        xid: u64,
+        segment: SegmentId,
+        page_no: u32,
+        slot: u16,
+    },
 }
 
 /// The legacy insert's payload length, validating the u16 value-length
@@ -179,6 +247,23 @@ pub fn encoded_len(rec: &WalRecord) -> usize {
             // (the u16 ceiling is cascade-page's `encode_cell` gate, applied
             // before a producer ever holds a cell).
             WalRecord::HeapInsert { cell, .. } => 4 + cell.len(),
+            WalRecord::HeapInsertV2 { cell, .. } => {
+                4 + 4 + 2 + cell.len()
+            }
+            WalRecord::HeapStampDeleter { .. } => 4 + 4 + 2 + 8 + 2 + 1,
+            WalRecord::HeapRelink { .. } => 4 + 4 + 2 + 8,
+            WalRecord::HeapPrune {
+                free,
+                redirects,
+                relink,
+                ..
+            } => {
+                4 + 4
+                    + 4 + 2 * free.len()
+                    + 4 + 4 * redirects.len()
+                    + 4 + (2 + 8) * relink.len()
+            }
+            WalRecord::HeapSlotFree { .. } => 4 + 4 + 2,
         }
 }
 
@@ -233,13 +318,105 @@ pub fn encode_with_flags(rec: &WalRecord, lsn: Lsn, epoch: u64, flags: u8) -> Ve
         }
         WalRecord::BulkLoad => (TYPE_BULK_LOAD, Vec::new()),
         WalRecord::UnloggedMarker => (TYPE_UNLOGGED_MARKER, Vec::new()),
+        WalRecord::HeapInsertV2 {
+            segment,
+            page_no,
+            slot,
+            cell,
+            ..
+        } => {
+            let mut p = Vec::with_capacity(10 + cell.len());
+            p.extend_from_slice(&segment.0.to_le_bytes());
+            p.extend_from_slice(&page_no.to_le_bytes());
+            p.extend_from_slice(&slot.to_le_bytes());
+            p.extend_from_slice(cell);
+            (TYPE_HEAP_INSERT_V2, p)
+        }
+        WalRecord::HeapStampDeleter {
+            segment,
+            page_no,
+            slot,
+            xmax,
+            next_flags,
+            clear_next,
+            ..
+        } => {
+            let mut p = Vec::with_capacity(17);
+            p.extend_from_slice(&segment.0.to_le_bytes());
+            p.extend_from_slice(&page_no.to_le_bytes());
+            p.extend_from_slice(&slot.to_le_bytes());
+            p.extend_from_slice(&xmax.to_le_bytes());
+            p.extend_from_slice(&next_flags.to_le_bytes());
+            p.push(*clear_next as u8);
+            (TYPE_HEAP_STAMP_DELETER, p)
+        }
+        WalRecord::HeapRelink {
+            segment,
+            page_no,
+            slot,
+            next,
+            ..
+        } => {
+            let mut p = Vec::with_capacity(14);
+            p.extend_from_slice(&segment.0.to_le_bytes());
+            p.extend_from_slice(&page_no.to_le_bytes());
+            p.extend_from_slice(&slot.to_le_bytes());
+            p.extend_from_slice(&next.to_le_bytes());
+            (TYPE_HEAP_RELINK, p)
+        }
+        WalRecord::HeapPrune {
+            segment,
+            page_no,
+            free,
+            redirects,
+            relink,
+            ..
+        } => {
+            let mut p = Vec::with_capacity(
+                12 + 2 * free.len() + 4 * redirects.len() + (2 + 8) * relink.len(),
+            );
+            p.extend_from_slice(&segment.0.to_le_bytes());
+            p.extend_from_slice(&page_no.to_le_bytes());
+            p.extend_from_slice(&(free.len() as u32).to_le_bytes());
+            for slot in free {
+                p.extend_from_slice(&slot.to_le_bytes());
+            }
+            p.extend_from_slice(&(redirects.len() as u32).to_le_bytes());
+            for (from, to) in redirects {
+                p.extend_from_slice(&from.to_le_bytes());
+                p.extend_from_slice(&to.to_le_bytes());
+            }
+            p.extend_from_slice(&(relink.len() as u32).to_le_bytes());
+            for (slot, next) in relink {
+                p.extend_from_slice(&slot.to_le_bytes());
+                p.extend_from_slice(&next.to_le_bytes());
+            }
+            (TYPE_HEAP_PRUNE, p)
+        }
+        WalRecord::HeapSlotFree {
+            segment,
+            page_no,
+            slot,
+            ..
+        } => {
+            let mut p = Vec::with_capacity(10);
+            p.extend_from_slice(&segment.0.to_le_bytes());
+            p.extend_from_slice(&page_no.to_le_bytes());
+            p.extend_from_slice(&slot.to_le_bytes());
+            (TYPE_HEAP_SLOT_FREE, p)
+        }
     };
     let xid = match rec {
         WalRecord::BeginTxn { xid }
         | WalRecord::CommitTxn { xid, .. }
         | WalRecord::AbortTxn { xid }
         | WalRecord::LegacyInsert { xid, .. }
-        | WalRecord::HeapInsert { xid, .. } => *xid,
+        | WalRecord::HeapInsert { xid, .. }
+        | WalRecord::HeapInsertV2 { xid, .. }
+        | WalRecord::HeapStampDeleter { xid, .. }
+        | WalRecord::HeapRelink { xid, .. }
+        | WalRecord::HeapPrune { xid, .. }
+        | WalRecord::HeapSlotFree { xid, .. } => *xid,
         WalRecord::ClosedTsHeartbeat { .. }
         | WalRecord::HlcHighWater { .. }
         | WalRecord::BulkLoad
@@ -365,6 +542,145 @@ pub fn decode(buf: &[u8]) -> Result<Decoded, DecodeError> {
                 cell: payload[4..].to_vec(),
             }
         }
+        // `[segment u32][page_no u32][slot u16][cell bytes verbatim]`.
+        TYPE_HEAP_INSERT_V2 if payload.len() >= 10 => {
+            let segment = SegmentId(u32::from_le_bytes(
+                payload[..4].try_into().expect("4 bytes"),
+            ));
+            let page_no = u32::from_le_bytes(payload[4..8].try_into().expect("4 bytes"));
+            let slot = u16::from_le_bytes(payload[8..10].try_into().expect("2 bytes"));
+            WalRecord::HeapInsertV2 {
+                xid,
+                segment,
+                page_no,
+                slot,
+                cell: payload[10..].to_vec(),
+            }
+        }
+        // `[segment u32][page_no u32][slot u16][xmax u64][flags u16][clear u8]`
+        // = 21 bytes, exactly.
+        TYPE_HEAP_STAMP_DELETER if payload.len() == 21 => {
+            let segment = SegmentId(u32::from_le_bytes(
+                payload[..4].try_into().expect("4 bytes"),
+            ));
+            let page_no = u32::from_le_bytes(payload[4..8].try_into().expect("4 bytes"));
+            let slot = u16::from_le_bytes(payload[8..10].try_into().expect("2 bytes"));
+            let xmax = u64::from_le_bytes(payload[10..18].try_into().expect("8 bytes"));
+            let next_flags = u16::from_le_bytes(payload[18..20].try_into().expect("2 bytes"));
+            let clear_next = payload[20] != 0;
+            WalRecord::HeapStampDeleter {
+                xid,
+                segment,
+                page_no,
+                slot,
+                xmax,
+                next_flags,
+                clear_next,
+            }
+        }
+        // `[segment u32][page_no u32][slot u16][next u64]` = 18 bytes.
+        TYPE_HEAP_RELINK if payload.len() == 18 => {
+            let segment = SegmentId(u32::from_le_bytes(
+                payload[..4].try_into().expect("4 bytes"),
+            ));
+            let page_no = u32::from_le_bytes(payload[4..8].try_into().expect("4 bytes"));
+            let slot = u16::from_le_bytes(payload[8..10].try_into().expect("2 bytes"));
+            let next = u64::from_le_bytes(payload[10..18].try_into().expect("8 bytes"));
+            WalRecord::HeapRelink {
+                xid,
+                segment,
+                page_no,
+                slot,
+                next,
+            }
+        }
+        // Verdict lists: three u32 counts, then the entries. Minimum payload
+        // is 8 (segment+page) + 12 (counts) = 20 " an all-empty verdict
+        // list is a legal prune (a compact-only pass). The counts must add
+        // up exactly " a CRC-valid record whose lists overrun its payload
+        // is a buggy encoder, refused.
+        TYPE_HEAP_PRUNE if payload.len() >= 20 => {
+            let segment = SegmentId(u32::from_le_bytes(
+                payload[..4].try_into().expect("4 bytes"),
+            ));
+            let page_no = u32::from_le_bytes(payload[4..8].try_into().expect("4 bytes"));
+            // The counts begin right after segment and page.
+            let mut at = 8usize;
+            let read_count = |at: &mut usize, payload: &[u8]| -> Option<u32> {
+                if *at + 4 > payload.len() {
+                    return None;
+                }
+                let n = u32::from_le_bytes(payload[*at..*at + 4].try_into().expect("4 bytes"));
+                *at += 4;
+                Some(n)
+            };
+            let free_count = match read_count(&mut at, payload) {
+                Some(n) => n as usize,
+                None => return Err(DecodeError::Corruption),
+            };
+            if at + 2 * free_count > payload.len() {
+                return Err(DecodeError::Corruption);
+            }
+            let mut free = Vec::with_capacity(free_count);
+            for _ in 0..free_count {
+                free.push(u16::from_le_bytes(
+                    payload[at..at + 2].try_into().expect("2 bytes"),
+                ));
+                at += 2;
+            }
+            let redirect_count = match read_count(&mut at, payload) {
+                Some(n) => n as usize,
+                None => return Err(DecodeError::Corruption),
+            };
+            if at + 4 * redirect_count > payload.len() {
+                return Err(DecodeError::Corruption);
+            }
+            let mut redirects = Vec::with_capacity(redirect_count);
+            for _ in 0..redirect_count {
+                redirects.push((
+                    u16::from_le_bytes(payload[at..at + 2].try_into().expect("2 bytes")),
+                    u16::from_le_bytes(payload[at + 2..at + 4].try_into().expect("2 bytes")),
+                ));
+                at += 4;
+            }
+            let relink_count = match read_count(&mut at, payload) {
+                Some(n) => n as usize,
+                None => return Err(DecodeError::Corruption),
+            };
+            if at + 10 * relink_count != payload.len() {
+                return Err(DecodeError::Corruption);
+            }
+            let mut relink = Vec::with_capacity(relink_count);
+            for _ in 0..relink_count {
+                relink.push((
+                    u16::from_le_bytes(payload[at..at + 2].try_into().expect("2 bytes")),
+                    u64::from_le_bytes(payload[at + 2..at + 10].try_into().expect("8 bytes")),
+                ));
+                at += 10;
+            }
+            WalRecord::HeapPrune {
+                xid,
+                segment,
+                page_no,
+                free,
+                redirects,
+                relink,
+            }
+        }
+        // `[segment u32][page_no u32][slot u16]` = 10 bytes.
+        TYPE_HEAP_SLOT_FREE if payload.len() == 10 => {
+            let segment = SegmentId(u32::from_le_bytes(
+                payload[..4].try_into().expect("4 bytes"),
+            ));
+            let page_no = u32::from_le_bytes(payload[4..8].try_into().expect("4 bytes"));
+            let slot = u16::from_le_bytes(payload[8..10].try_into().expect("2 bytes"));
+            WalRecord::HeapSlotFree {
+                xid,
+                segment,
+                page_no,
+                slot,
+            }
+        }
         TYPE_CLOSED_TS_HEARTBEAT if payload.len() == 8 => WalRecord::ClosedTsHeartbeat {
             closed_ts: u64::from_le_bytes(payload.try_into().expect("8 bytes")),
         },
@@ -403,6 +719,11 @@ fn is_known_type(t: u8) -> bool {
             | TYPE_HLC_HIGH_WATER
             | TYPE_BULK_LOAD
             | TYPE_UNLOGGED_MARKER
+            | TYPE_HEAP_INSERT_V2
+            | TYPE_HEAP_STAMP_DELETER
+            | TYPE_HEAP_RELINK
+            | TYPE_HEAP_PRUNE
+            | TYPE_HEAP_SLOT_FREE
     )
 }
 

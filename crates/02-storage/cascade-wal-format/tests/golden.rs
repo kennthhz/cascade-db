@@ -127,3 +127,208 @@ fn group_end_rides_exactly_the_flagged_records() {
     assert!(second.group_end);
     assert_eq!(first.total + second.total, stream.len());
 }
+
+// ---------------------------------------------------------------------------
+// The heap DML family: types 10"14 (heap H8). The payloads are one-way
+// doors like the header above: field for field, little-endian, in these
+// offsets.
+// ---------------------------------------------------------------------------
+
+use cascade_types::SegmentId;
+
+/// F01a " HEAP_INSERT_V2's header fields are pinned: segment, page, slot
+/// in the payload's first ten bytes, the cell verbatim after them.
+#[test]
+fn heap_insert_v2_bytes_are_pinned() {
+    let cell = [0xAA, 0xBB, 0xCC];
+    let rec = WalRecord::HeapInsertV2 {
+        xid: 7,
+        segment: SegmentId(3),
+        page_no: 9,
+        slot: 4,
+        cell: cell.to_vec(),
+    };
+    let bytes = encode(&rec, Lsn(0x2000), 1);
+    assert_eq!(bytes.len(), HEADER_LEN + 10 + 3 + CRC_LEN);
+    assert_eq!(bytes[8], 10, "type byte");
+    assert_eq!(&bytes[HEADER_LEN..HEADER_LEN + 4], &3u32.to_le_bytes(), "segment");
+    assert_eq!(&bytes[HEADER_LEN + 4..HEADER_LEN + 8], &9u32.to_le_bytes(), "page");
+    assert_eq!(&bytes[HEADER_LEN + 8..HEADER_LEN + 10], &4u16.to_le_bytes(), "slot");
+    assert_eq!(&bytes[HEADER_LEN + 10..HEADER_LEN + 13], &cell[..], "cell verbatim");
+}
+
+/// F01b " HEAP_STAMP_DELETER's payload is pinned: 21 bytes (segment, page,
+/// slot, deleter word, next-flags, clear byte).
+#[test]
+fn heap_stamp_deleter_bytes_are_pinned() {
+    let rec = WalRecord::HeapStampDeleter {
+        xid: 2,
+        segment: SegmentId(1),
+        page_no: 5,
+        slot: 3,
+        xmax: 0xA0B0,
+        next_flags: 0x0003,
+        clear_next: true,
+    };
+    let bytes = encode(&rec, Lsn(0x40), 1);
+    assert_eq!(bytes.len(), HEADER_LEN + 21 + CRC_LEN);
+    assert_eq!(bytes[8], 11, "type byte");
+    assert_eq!(
+        &bytes[HEADER_LEN..HEADER_LEN + 10],
+        &1u32.to_le_bytes().iter().chain(&5u32.to_le_bytes()).chain(&3u16.to_le_bytes())
+            .copied().collect::<Vec<u8>>()[..],
+        "segment, page, slot",
+    );
+    assert_eq!(&bytes[HEADER_LEN + 10..HEADER_LEN + 18], &0xA0B0u64.to_le_bytes());
+    assert_eq!(&bytes[HEADER_LEN + 18..HEADER_LEN + 20], &3u16.to_le_bytes());
+    assert_eq!(bytes[HEADER_LEN + 20], 1, "clear_next");
+}
+
+/// F01c " HEAP_RELINK's payload is pinned: 18 bytes, pointer word last.
+#[test]
+fn heap_relink_bytes_are_pinned() {
+    let rec = WalRecord::HeapRelink {
+        xid: 2,
+        segment: SegmentId(1),
+        page_no: 5,
+        slot: 3,
+        next: 0x0004_0000_0007,
+    };
+    let bytes = encode(&rec, Lsn(0x60), 1);
+    assert_eq!(bytes.len(), HEADER_LEN + 18 + CRC_LEN);
+    assert_eq!(bytes[8], 12, "type byte");
+    assert_eq!(&bytes[HEADER_LEN + 10..HEADER_LEN + 18], &0x0004_0000_0007u64.to_le_bytes());
+}
+
+/// F01d " HEAP_SLOT_FREE's payload is pinned: 10 bytes.
+#[test]
+fn heap_slot_free_bytes_are_pinned() {
+    let rec = WalRecord::HeapSlotFree {
+        xid: 2,
+        segment: SegmentId(1),
+        page_no: 5,
+        slot: 3,
+    };
+    let bytes = encode(&rec, Lsn(0x80), 1);
+    assert_eq!(bytes.len(), HEADER_LEN + 10 + CRC_LEN);
+    assert_eq!(bytes[8], 14, "type byte");
+    assert_eq!(&bytes[HEADER_LEN..HEADER_LEN + 4], &1u32.to_le_bytes(), "segment");
+    assert_eq!(&bytes[HEADER_LEN + 4..HEADER_LEN + 8], &5u32.to_le_bytes(), "page");
+    assert_eq!(&bytes[HEADER_LEN + 8..HEADER_LEN + 10], &3u16.to_le_bytes(), "slot");
+}
+
+/// F02 " round trip: every new type decodes to the record that encoded it.
+#[test]
+fn heap_dml_records_round_trip() {
+    let records = vec![
+        WalRecord::HeapInsertV2 {
+            xid: 7,
+            segment: SegmentId(3),
+            page_no: 9,
+            slot: 4,
+            cell: vec![1, 2, 3, 4, 5],
+        },
+        WalRecord::HeapStampDeleter {
+            xid: 7,
+            segment: SegmentId(3),
+            page_no: 9,
+            slot: 4,
+            xmax: 0x1234,
+            next_flags: 0x0001,
+            clear_next: false,
+        },
+        WalRecord::HeapRelink {
+            xid: 7,
+            segment: SegmentId(3),
+            page_no: 9,
+            slot: 4,
+            next: 0x0005_0000_0002,
+        },
+        WalRecord::HeapPrune {
+            xid: 7,
+            segment: SegmentId(3),
+            page_no: 9,
+            free: vec![1, 3],
+            redirects: vec![(0, 2)],
+            relink: vec![(4, 0x0007_0000_0009)],
+        },
+        WalRecord::HeapSlotFree {
+            xid: 7,
+            segment: SegmentId(3),
+            page_no: 9,
+            slot: 3,
+        },
+    ];
+    for rec in &records {
+        let bytes = encode(rec, Lsn(0x100), 1);
+        let decoded = decode(&bytes).expect("decodes");
+        assert_eq!(&decoded.record, rec, "round trip");
+        assert_eq!(decoded.total, bytes.len());
+    }
+}
+
+/// F02b " HEAP_PRUNE's list arithmetic: the counts must add up exactly to
+/// the payload, and the walker refuses a torn record.
+#[test]
+fn heap_prune_payload_layout_is_pinned() {
+    let rec = WalRecord::HeapPrune {
+        xid: 7,
+        segment: SegmentId(1),
+        page_no: 5,
+        free: vec![1, 3, 4],
+        redirects: vec![(0, 2)],
+        relink: vec![],
+    };
+    let bytes = encode(&rec, Lsn(0x100), 1);
+    // Payload = segment+page (8) + 3 counts (12) + 3 slots (6)
+    //            + 1 pair (4) = 30; total = 36 + 30 + 4.
+    assert_eq!(bytes.len(), HEADER_LEN + 30 + CRC_LEN);
+    // The counts, in order: free at +8, redirects at +18 (after the three
+    // 2-byte free entries), relink at +22 (after the one 4-byte pair).
+    assert_eq!(&bytes[HEADER_LEN + 8..HEADER_LEN + 12], &3u32.to_le_bytes());
+    assert_eq!(&bytes[HEADER_LEN + 18..HEADER_LEN + 22], &1u32.to_le_bytes());
+    assert_eq!(&bytes[HEADER_LEN + 26..HEADER_LEN + 30], &0u32.to_le_bytes());
+    // The lists themselves, between the counts: three 2-byte free slots
+    // at +12, then the one 4-byte redirect pair at +22.
+    assert_eq!(&bytes[HEADER_LEN + 12..HEADER_LEN + 18], &[1, 0, 3, 0, 4, 0][..]);
+    assert_eq!(&bytes[HEADER_LEN + 22..HEADER_LEN + 26], &[0, 0, 2, 0][..]);
+}
+
+/// F03 " damage: a torn record, a bad CRC, and an unknown type byte each
+/// refuse " for the new family exactly as for the old.
+#[test]
+fn heap_dml_damage_refuses() {
+    let rec = WalRecord::HeapRelink {
+        xid: 7,
+        segment: SegmentId(1),
+        page_no: 5,
+        slot: 3,
+        next: 0x42,
+    };
+    let bytes = encode(&rec, Lsn(0x100), 1);
+    // Torn: truncated mid-payload.
+    assert!(decode(&bytes[..bytes.len() - 2]).is_err(), "a torn record refuses");
+    // The walker names the truncation.
+    assert!(matches!(
+        walk(&bytes[..bytes.len() - 2]),
+        Err(WalkError::Truncated)
+    ));
+    // Bad CRC: flip one byte.
+    let mut bad = bytes.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0xFF;
+    assert!(decode(&bad).is_err());
+    // Unknown type: an unallocated byte in the family (15). The CRC covers
+    // the type byte, so the damaged record must be re-stamped to reach the
+    // type dispatch " what this isolates is the refusal being *named*,
+    // not the CRC catching the flip.
+    let mut unknown = bytes.clone();
+    unknown[8] = 15;
+    let n = unknown.len();
+    let crc = crc32fast::hash(&unknown[..n - CRC_LEN]);
+    unknown[n - CRC_LEN..].copy_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        decode(&unknown),
+        Err(DecodeError::UnknownRecordType(15))
+    ));
+}
