@@ -1,9 +1,17 @@
 //! Per-core `!Send` PostgreSQL session loop (FR-1.4, FR-1.7, FR-2.5, FR-5.2–5.7).
+//!
+//! The session owns the WIRE half only: transaction-control semantics
+//! (`BEGIN`/`COMMIT`/`ROLLBACK`, `25P01`/`25001`/`25P02`) live in the engine
+//! behind [`QueryService`], which reports [`ExecOutcome::Txn`] results the
+//! session mirrors for `ReadyForQuery`, portal lifetimes, and the GUC stack.
 
 use std::{
+    future::Future,
     marker::PhantomData,
+    pin::pin,
     rc::Rc,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{Arc, atomic::AtomicU64},
+    task::{Poll, Waker},
 };
 
 use cascade_pgwire::{
@@ -13,11 +21,79 @@ use cascade_pgwire::{
 use futures_lite::{AsyncRead, AsyncWrite};
 
 use crate::{
-    config::{ConnGaugeGuard, HandoffPayload, InFlightGuard, SessionConfig},
+    config::{HandoffPayload, InFlightGuard, SessionConfig},
     contracts::{CredentialSource, QueryService, RoleSecret, SessionRt},
     protocol::{extended::ExtendedState, simple::handle_simple_query},
     state::SessionState,
 };
+
+/// The reaper's view of one live session (dependency-inverted: the runtime
+/// adapter implements this over its ring-local registry; this crate never
+/// names the runtime). One `id` per session, registered before the first
+/// read and unregistered by the caller when `run` returns.
+pub trait ReapWatch {
+    /// Condemned — the session must close with no further protocol output.
+    fn is_dropped(&self, id: u64) -> bool;
+    /// The session is parked in its message read (the ONLY reap-eligible state).
+    fn set_waiting(&self, id: u64, waiting: bool);
+    /// Stores the parked poll's waker — the reaper's wake must land on it.
+    fn store_waker(&self, id: u64, waker: &Waker);
+    /// Marks the statement window (the stall rule keys on it).
+    fn set_in_flight(&self, id: u64, in_flight: bool);
+    /// Statement completed — the idle clock resets here.
+    fn touch(&self, id: u64);
+}
+
+/// One message read, interruptible by the reaper. While parked, the session
+/// marks itself `waiting` in its registry entry; a condemnation during the
+/// wait returns `Ok(None)` — indistinguishable from EOF at this layer, so
+/// the session exits through the ordinary cleanup path. The waker is
+/// re-stored on every poll. `reap == None` (reaping disabled) is the plain
+/// read, zero overhead.
+async fn reap_read<S: AsyncRead + AsyncWrite + Unpin>(
+    reap: Option<(&dyn ReapWatch, u64)>,
+    conn: &mut PgConnection<S>,
+) -> Result<Option<FrontendMsg>, WireError> {
+    let Some((watch, id)) = reap else {
+        return conn.read_msg().await;
+    };
+    watch.set_waiting(id, true);
+    let mut inner = pin!(conn.read_msg());
+    let res = std::future::poll_fn(|cx| {
+        if watch.is_dropped(id) {
+            return Poll::Ready(Ok(None));
+        }
+        watch.store_waker(id, cx.waker());
+        Future::poll(inner.as_mut(), cx)
+    })
+    .await;
+    watch.set_waiting(id, false);
+    res
+}
+
+/// One await-able window, interruptible by the reaper — [`reap_read`]
+/// generalized to the STATEMENT window (the stall rule's rescue path: a
+/// statement wedged past `stall_reap_ms` on a lost io_uring completion is
+/// condemned even though it is not parked in its read). Returns `None` when
+/// condemned: the caller closes with no further protocol output and the
+/// ordinary cleanup runs.
+async fn rescoped<F: std::future::Future>(
+    reap: Option<(&dyn ReapWatch, u64)>,
+    body: F,
+) -> Option<F::Output> {
+    let Some((watch, id)) = reap else {
+        return Some(body.await);
+    };
+    let mut inner = pin!(body);
+    std::future::poll_fn(|cx| {
+        if watch.is_dropped(id) {
+            return Poll::Ready(None);
+        }
+        watch.store_waker(id, cx.waker());
+        Future::poll(inner.as_mut(), cx).map(Some)
+    })
+    .await
+}
 
 /// `!Send` per-core session owning one client connection for its entire lifetime.
 pub struct Session<S> {
@@ -25,24 +101,26 @@ pub struct Session<S> {
     state: SessionState,
     extended: ExtendedState,
     cfg: SessionConfig,
-    _conn_guard: ConnGaugeGuard,
-    inflight: Arc<AtomicU32>,
+    inflight: Arc<AtomicU64>,
     _not_send: PhantomData<Rc<()>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     /// Adopts a `HandoffPayload` on the home worker core, runs authentication,
-    /// checks `superuser_reserved_connections`, emits initial `ParameterStatus` +
-    /// `BackendKeyData` + `ReadyForQuery`, and returns the ready `Session`.
+    /// checks `superuser_reserved_connections` against `conn_total` (the live
+    /// admitted-connection count INCLUDING this one), emits initial
+    /// `ParameterStatus` + `BackendKeyData` + `ReadyForQuery`, and returns the
+    /// ready `Session`. `Ok(None)` means the connection was refused (FATAL
+    /// sent and closed): unknown user or over the reserved-slot line.
     #[allow(clippy::too_many_arguments)]
     pub async fn authenticate_and_start<C>(
         payload: HandoffPayload<S>,
         cfg: SessionConfig,
-        conn_guard: ConnGaugeGuard,
-        inflight: Arc<AtomicU32>,
+        inflight: Arc<AtomicU64>,
         creds: &C,
         cancel_key: CancelKey,
         rng: &mut dyn WireRng,
+        conn_total: u32,
     ) -> Result<Option<Self>, WireError>
     where
         C: CredentialSource,
@@ -54,7 +132,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let mut conn = PgConnection::new(stream, payload.leftover, cfg.frame_limits);
 
         let Some(role) = creds.lookup_role(payload.db_id, &payload.startup.user) else {
-            // Unknown user -> dummy SCRAM + 28P01
+            // Unknown user -> dummy SCRAM + 28P01 (mock exchange: the flow
+            // must not reveal that the role does not exist).
             let mut scram = ScramServer::dummy(payload.channel_binding);
             conn.queue(&BackendMsg::Authentication(AuthRequest::Sasl(
                 scram.advertised_mechanisms(),
@@ -75,23 +154,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             return Ok(None);
         };
 
-        // Run real authentication (SCRAM-SHA-256/-PLUS or MD5).
+        // Run real authentication (SCRAM-SHA-256/-PLUS, MD5, or trust).
         let auth_res = match &role.secret {
             RoleSecret::Scram(verifier) => {
                 run_scram_auth(&mut conn, verifier.clone(), payload.channel_binding, rng).await
             }
             RoleSecret::Md5(stored) => run_md5_auth(&mut conn, stored, rng).await,
+            RoleSecret::Trust => Ok(()),
         };
         if let Err(e) = auth_res {
             conn.send_fatal_and_close(&e.to_fatal_fields()).await?;
             return Ok(None);
         }
 
-        // Post-auth superuser_reserved_connections check (FR-5.1 / FR-5.2).
+        // Post-auth superuser_reserved_connections check (FR-5.1 / FR-5.2):
+        // only superusers may land in the reserved band.
         let normal_cap = cfg
             .max_connections
             .saturating_sub(cfg.superuser_reserved_connections);
-        if conn_guard.current() > normal_cap && !role.is_superuser {
+        if conn_total > normal_cap && !role.is_superuser {
             conn.send_fatal_and_close(&ErrorFields::fatal(
                 sqlstate::TOO_MANY_CONNECTIONS,
                 "remaining connection slots are reserved for roles with the SUPERUSER attribute",
@@ -100,8 +181,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             return Ok(None);
         }
 
-        // Emit AuthenticationOk -> NegotiateProtocolVersion (if needed) -> ParameterStatus ->
-        // BackendKeyData -> ReadyForQuery('I').
+        // AuthenticationOk -> NegotiateProtocolVersion (if needed) ->
+        // ParameterStatus -> BackendKeyData -> ReadyForQuery('I').
         conn.queue(&BackendMsg::Authentication(AuthRequest::Ok))?;
 
         let needs_negotiate = (payload.startup.version == ProtocolVersion::V3_2
@@ -150,7 +231,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             state,
             extended: ExtendedState::new(),
             cfg,
-            _conn_guard: conn_guard,
             inflight,
             _not_send: PhantomData,
         }))
@@ -160,39 +240,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         &self.state
     }
 
-    /// Runs the session message loop until `Terminate`, EOF, drain, or reaper trigger.
+    /// Runs the session message loop until `Terminate`, EOF, drain, reaper
+    /// condemnation, or cancel. `reap` carries the caller-registered watch +
+    /// session id (reaping disabled when `None`). On return the caller owns
+    /// cleanup of its own bookkeeping (reaper entry, connection gauge); the
+    /// session's own cleanup — a mid-transaction abort through
+    /// `QueryService::rollback_txn` — runs here (FR-15).
     pub async fn run<Q: QueryService>(
         &mut self,
         query: &mut Q,
         rt: &dyn SessionRt,
+        reap: Option<(&dyn ReapWatch, u64)>,
     ) -> Result<(), WireError> {
         let mut last_activity_ms = rt.now_ms();
-
         loop {
+            // A cancel (composed into `is_reaped` by the adapter) closes the
+            // session silently between statements. Draining is NOT checked
+            // here: a draining session must stay alive to refuse its NEXT
+            // statement with a wire 57P01 (§10.2 step 2b), which `process`
+            // sends per message.
             if rt.is_reaped() {
-                if self.state.txn_status != TxnStatus::Idle {
-                    query.rollback_txn(&self.state.ctx);
-                }
                 return Ok(());
             }
-            if rt.is_draining() {
-                if self.state.txn_status != TxnStatus::Idle {
-                    query.rollback_txn(&self.state.ctx);
-                }
-                self.conn
-                    .send_fatal_and_close(&ErrorFields::fatal(
-                        sqlstate::ADMIN_SHUTDOWN,
-                        "terminating connection due to administrator command",
-                    ))
-                    .await?;
-                return Ok(());
-            }
-
             if let Some(idle_limit) = self.cfg.idle_session_timeout {
                 if rt.now_ms().saturating_sub(last_activity_ms) >= idle_limit.as_millis() as u64 {
-                    if self.state.txn_status != TxnStatus::Idle {
-                        query.rollback_txn(&self.state.ctx);
-                    }
                     self.conn
                         .send_fatal_and_close(&ErrorFields::fatal(
                             "57P05",
@@ -205,114 +276,195 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
             self.conn.flush_async_if_idle().await?;
 
-            let Some(msg) = self.conn.read_msg().await? else {
-                if self.state.txn_status != TxnStatus::Idle {
-                    query.rollback_txn(&self.state.ctx);
-                }
-                return Ok(());
-            };
-
-            let _inflight_guard = InFlightGuard::enter(self.inflight.clone());
-            self.state.ctx.deadline_ms = self
-                .cfg
-                .statement_timeout
-                .map(|d| rt.now_ms().saturating_add(d.as_millis() as u64));
-
-            match msg {
-                FrontendMsg::Terminate => {
-                    if self.state.txn_status != TxnStatus::Idle {
-                        query.rollback_txn(&self.state.ctx);
-                    }
+            // The read (reaper-interruptible), then the statement window
+            // (reaper-interruptible via `rescoped`), mirroring the runtime
+            // session loop's structure one-for-one.
+            let msg = match reap_read(reap, &mut self.conn).await {
+                Ok(m) => m,
+                Err(WireError::UnexpectedEof) => return Ok(()),
+                Err(e) => {
+                    // Framing violation: answer 08P01, then close — the
+                    // stream can no longer be trusted.
+                    let _ = self.conn.send_fatal_and_close(&e.to_fatal_fields()).await;
                     return Ok(());
                 }
-                FrontendMsg::Query(sql) => {
-                    handle_simple_query(&mut self.conn, &mut self.state, query, rt, &sql).await?;
-                    self.conn.shrink_idle_buffers();
-                }
-                FrontendMsg::Parse {
+            };
+
+            let close = rescoped(reap, self.process(msg, query, rt, reap)).await;
+            // `None` is the stall abort: close with no further protocol
+            // output (the wedged op may itself have been a response write).
+            if close != Some(false) {
+                break;
+            }
+            last_activity_ms = rt.now_ms();
+        }
+        // FR-15 cleanup: a mid-txn exit (disconnect, Terminate, drain,
+        // reaper, cancel) aborts. The engine's rollback is the single
+        // place the abandoned transaction is accounted.
+        if self.state.txn_status != TxnStatus::Idle {
+            query.rollback_txn(&self.state.ctx).await;
+            self.state.txn_status = TxnStatus::Idle;
+        }
+        Ok(())
+    }
+
+    /// Processes one message inside the reaper-rescoped statement window.
+    /// Returns `true` to close the connection. The drain refusal (57P01)
+    /// precedes the in-flight increment, so a refused statement never
+    /// counts as work (the §10.2 2c guarantee's flip side).
+    async fn process<Q: QueryService>(
+        &mut self,
+        msg: Option<FrontendMsg>,
+        query: &mut Q,
+        rt: &dyn SessionRt,
+        reap: Option<(&dyn ReapWatch, u64)>,
+    ) -> bool {
+        let Some(msg) = msg else {
+            // EOF — or the reaper condemned the connection while it waited
+            // for the client; indistinguishable here, both close.
+            return true;
+        };
+        // §10.2 step 2b: draining refuses the NEXT statement — anything
+        // already read before the flag was set still ran. The rollback of
+        // an open transaction happens in `run`'s cleanup, not here.
+        if rt.is_draining() {
+            let _ = self
+                .conn
+                .send_fatal_and_close(&ErrorFields::fatal(
+                    sqlstate::ADMIN_SHUTDOWN,
+                    "terminating connection: the server is shutting down",
+                ))
+                .await;
+            return true;
+        }
+        // The drain's wait counts this statement as in-flight until its
+        // response went out (§10.2 step 2c); the guard balances the
+        // increment on EVERY exit, unwinding included.
+        let _inflight = InFlightGuard::enter(self.inflight.clone());
+        self.state.ctx.deadline_ms = self
+            .cfg
+            .statement_timeout
+            .map(|d| rt.now_ms().saturating_add(d.as_millis() as u64));
+        // The stall rule's clock starts here; every other exit path leaves
+        // the entry to the caller's unregister.
+        if let Some((watch, id)) = reap {
+            watch.set_in_flight(id, true);
+        }
+
+        let close = self.dispatch(msg, query, rt).await.unwrap_or(true);
+        if !close {
+            // The statement just COMPLETED — its response is out. The
+            // reaper's idle clock resets here, never at statement start.
+            if let Some((watch, id)) = reap {
+                watch.set_in_flight(id, false);
+                watch.touch(id);
+            }
+        }
+        close
+    }
+
+    async fn dispatch<Q: QueryService>(
+        &mut self,
+        msg: FrontendMsg,
+        query: &mut Q,
+        rt: &dyn SessionRt,
+    ) -> Result<bool, WireError> {
+        match msg {
+            FrontendMsg::Terminate => Ok(true),
+            FrontendMsg::Query(sql) => {
+                handle_simple_query(&mut self.conn, &mut self.state, query, rt, &sql).await?;
+                self.conn.shrink_idle_buffers();
+                Ok(false)
+            }
+            FrontendMsg::Parse {
+                statement,
+                query: sql,
+                param_types,
+            } => {
+                self.extended.handle_parse(
+                    &mut self.conn,
+                    &mut self.state,
+                    query,
                     statement,
-                    query: sql,
+                    sql,
                     param_types,
-                } => {
-                    self.extended.handle_parse(
-                        &mut self.conn,
-                        &mut self.state,
-                        query,
-                        statement,
-                        sql,
-                        param_types,
-                    )?;
-                }
-                FrontendMsg::Bind {
+                )?;
+                Ok(false)
+            }
+            FrontendMsg::Bind {
+                portal,
+                statement,
+                param_formats,
+                params,
+                result_formats,
+            } => {
+                self.extended.handle_bind(
+                    &mut self.conn,
+                    &mut self.state,
+                    query,
                     portal,
                     statement,
                     param_formats,
                     params,
                     result_formats,
-                } => {
-                    self.extended.handle_bind(
-                        &mut self.conn,
-                        &mut self.state,
-                        query,
-                        portal,
-                        statement,
-                        param_formats,
-                        params,
-                        result_formats,
-                    )?;
-                }
-                FrontendMsg::Describe { target, name } => {
-                    self.extended
-                        .handle_describe(&mut self.conn, &mut self.state, target, &name)?;
-                }
-                FrontendMsg::Execute { portal, max_rows } => {
-                    self.extended
-                        .handle_execute(&mut self.conn, &mut self.state, query, rt, &portal, max_rows)
-                        .await?;
-                }
-                FrontendMsg::Close { target, name } => {
-                    self.extended
-                        .handle_close(&mut self.conn, &mut self.state, target, &name)?;
-                }
-                FrontendMsg::Flush => {
-                    self.extended.handle_flush(&mut self.conn).await?;
-                }
-                FrontendMsg::Sync => {
-                    self.extended
-                        .handle_sync(&mut self.conn, &mut self.state, query)
-                        .await?;
-                    self.conn.shrink_idle_buffers();
-                }
-                FrontendMsg::CopyData(_) | FrontendMsg::CopyDone | FrontendMsg::CopyFail(_) => {
-                    // Outside an active COPY IN, these are protocol violations.
-                    self.conn
-                        .send_fatal_and_close(&ErrorFields::fatal(
-                            sqlstate::PROTOCOL_VIOLATION,
-                            "unexpected COPY message outside COPY IN",
-                        ))
-                        .await?;
-                    return Ok(());
-                }
-                FrontendMsg::PasswordOrSasl(_) => {
-                    self.conn
-                        .send_fatal_and_close(&ErrorFields::fatal(
-                            sqlstate::PROTOCOL_VIOLATION,
-                            "unexpected authentication message after startup",
-                        ))
-                        .await?;
-                    return Ok(());
-                }
-                _ => {
-                    self.conn
-                        .send_fatal_and_close(&ErrorFields::fatal(
-                            sqlstate::FEATURE_NOT_SUPPORTED,
-                            "unsupported frontend message",
-                        ))
-                        .await?;
-                    return Ok(());
-                }
+                )?;
+                Ok(false)
             }
-            last_activity_ms = rt.now_ms();
+            FrontendMsg::Describe { target, name } => {
+                self.extended
+                    .handle_describe(&mut self.conn, &self.state, target, &name)?;
+                Ok(false)
+            }
+            FrontendMsg::Execute { portal, max_rows } => {
+                self.extended
+                    .handle_execute(&mut self.conn, &mut self.state, query, rt, &portal, max_rows)
+                    .await?;
+                Ok(false)
+            }
+            FrontendMsg::Close { target, name } => {
+                self.extended
+                    .handle_close(&mut self.conn, &mut self.state, target, &name)?;
+                Ok(false)
+            }
+            FrontendMsg::Flush => {
+                self.extended.handle_flush(&mut self.conn).await?;
+                Ok(false)
+            }
+            FrontendMsg::Sync => {
+                self.extended
+                    .handle_sync(&mut self.conn, &mut self.state, query)
+                    .await?;
+                self.conn.shrink_idle_buffers();
+                Ok(false)
+            }
+            FrontendMsg::CopyData(_) | FrontendMsg::CopyDone | FrontendMsg::CopyFail(_) => {
+                // Outside an active COPY IN, these are protocol violations.
+                self.conn
+                    .send_fatal_and_close(&ErrorFields::fatal(
+                        sqlstate::PROTOCOL_VIOLATION,
+                        "unexpected COPY message outside COPY IN",
+                    ))
+                    .await?;
+                Ok(true)
+            }
+            FrontendMsg::PasswordOrSasl(_) => {
+                self.conn
+                    .send_fatal_and_close(&ErrorFields::fatal(
+                        sqlstate::PROTOCOL_VIOLATION,
+                        "unexpected authentication message after startup",
+                    ))
+                    .await?;
+                Ok(true)
+            }
+            _ => {
+                self.conn
+                    .send_fatal_and_close(&ErrorFields::fatal(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "unsupported frontend message",
+                    ))
+                    .await?;
+                Ok(true)
+            }
         }
     }
 
@@ -404,8 +556,8 @@ mod tests {
     fn acceptor_enforces_boot_gate_hide_unknown_db_and_handoff() {
         block_on(async {
             let mut rng = SeededRng::new(1);
-            let live = Arc::new(AtomicU32::new(0));
-            let acc = Acceptor::new(SessionConfig::default(), StartupConfig::default(), live.clone());
+            let live = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let acc = Acceptor::new(SessionConfig::default(), StartupConfig::default(), live);
             let peer: std::net::SocketAddr = "127.0.0.1:54321".parse().unwrap();
 
             // Unknown DB with hide_unknown_database=false -> 3D000
@@ -413,7 +565,10 @@ mod tests {
                 dbs: HashMap::new(),
                 placement: Placement::Local(CoreId(0)),
             };
-            let s = FaultyStream::new(startup_pkt(PROTOCOL_3_0, b"user\0a\0database\0nope\0\0"), FaultMode::None);
+            let s = FaultyStream::new(
+                startup_pkt(PROTOCOL_3_0, b"user\0a\0database\0nope\0\0"),
+                FaultMode::None,
+            );
             assert!(matches!(
                 acc.accept_one(s, peer, false, &placer, &mut rng).await.unwrap(),
                 AcceptAction::Rejected
@@ -426,7 +581,10 @@ mod tests {
                 dbs: dbs.clone(),
                 placement: Placement::NotReady,
             };
-            let s = FaultyStream::new(startup_pkt(PROTOCOL_3_0, b"user\0a\0database\0app\0\0"), FaultMode::None);
+            let s = FaultyStream::new(
+                startup_pkt(PROTOCOL_3_0, b"user\0a\0database\0app\0\0"),
+                FaultMode::None,
+            );
             assert!(matches!(
                 acc.accept_one(s, peer, false, &placer_boot, &mut rng).await.unwrap(),
                 AcceptAction::Rejected
@@ -454,14 +612,14 @@ mod tests {
     #[test]
     fn session_simple_and_extended_query_end_to_end() {
         block_on(async {
-            let live = Arc::new(AtomicU32::new(0));
-            let inflight = Arc::new(AtomicU32::new(0));
+            let inflight = Arc::new(AtomicU64::new(0));
 
-            // Test simple + extended query directly on Session with FakeQueryService
+            // Simple + extended query directly on Session with FakeQueryService
             let cfg = SessionConfig::default();
-            let guard = ConnGaugeGuard::try_acquire(live, 10).unwrap();
             let mut wire_in = Vec::new();
-            // Simple: empty query, then BEGIN; INSERT; ROLLBACK, then extended Parse+Bind+Describe+Execute+Sync, then Terminate
+            // Simple: empty query, then BEGIN; CREATE DATABASE (25001 inside txn);
+            // SELECT (25P02 in FailedTxn); ROLLBACK; then extended
+            // Parse+Bind+Describe+Execute, Close-nonexistent, Flush, Sync, Terminate
             wire_in.extend(msg_frame(b'Q', b"   \0"));
             wire_in.extend(msg_frame(b'Q', b"BEGIN\0"));
             wire_in.extend(msg_frame(b'Q', b"CREATE DATABASE x\0")); // 25001 inside txn -> FailedTxn
@@ -485,14 +643,13 @@ mod tests {
                 state,
                 extended: ExtendedState::new(),
                 cfg,
-                _conn_guard: guard,
                 inflight,
                 _not_send: PhantomData,
             };
 
             let mut qs = FakeQueryService::default();
             let rt = FakeRt::default();
-            sess.run(&mut qs, &rt).await.unwrap();
+            sess.run(&mut qs, &rt, None).await.unwrap();
             assert_eq!(qs.rollbacks, 1);
             assert!(rt.phases.lock().unwrap().contains(&"serialize"));
         });

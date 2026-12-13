@@ -161,6 +161,12 @@ fn parse_startup_params(mut p: &[u8]) -> Result<Vec<(String, String)>, WireError
 fn decode_regular(tag: u8, p: &[u8]) -> Result<FrontendMsg, WireError> {
     match tag {
         b'Q' => {
+            // PG framing: 'Q' with length exactly 4 carries NO query string
+            // — the empty query, answered EmptyQueryResponse. Anything else
+            // is one NUL-terminated string.
+            if p.is_empty() {
+                return Ok(FrontendMsg::Query(String::new()));
+            }
             let (sql, rest) = read_cstr(p)?;
             if !rest.is_empty() {
                 return Err(WireError::protocol("trailing bytes in Query"));

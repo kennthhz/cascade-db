@@ -10,6 +10,7 @@ pub mod contracts;
 pub mod protocol;
 pub mod proxy;
 pub mod session;
+pub mod split;
 pub mod state;
 #[cfg(test)]
 pub mod testutil;
@@ -24,5 +25,5 @@ pub use contracts::{
     UsageSink,
 };
 pub use proxy::{ProxyHeader, forward_one_way};
-pub use session::Session;
+pub use session::{ReapWatch, Session};
 pub use state::{GucStore, PortalEntry, PreparedEntry, PreparedRegistry, SessionState};

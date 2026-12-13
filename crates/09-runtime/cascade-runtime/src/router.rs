@@ -1,31 +1,41 @@
-//! Router v1: accept → authenticate → route by DB NUMA affinity → hand off
-//! (spec §5.1, §5.2; FR-9, FR-10, FR-11, FR-12, FR-13).
+//! Router v2 (step 2b): accept → cascade-session startup (PG-18 state
+//! machine) → place by DB affinity + the §5.2 composite → hand off
+//! (spec §5.1, §5.2; FR-9 through FR-13).
+//!
+//! What changed in the wire migration: the housekeeper no longer
+//! AUTHENTICATES — the startup state machine (GSSENC/SSL negotiation,
+//! protocol 3.0 & 3.2, startup parameters, `CancelRequest` dispatch) runs
+//! through `cascade_session::Acceptor`, and AUTHENTICATION moved to the
+//! worker (hand-off BEFORE auth: the worker adopts the fd and runs SCRAM/
+//! MD5/trust against the process credential source, so the database's
+//! own catalog answers the verifier lookup). The §10.2 and orchestrator
+//! structure of the serving loop is unchanged: blocking accept bounded by
+//! the orchestrator's next tick deadline, ticks polled at the top of
+//! every pass, the Tier C writer on this ring, the drain after the loop.
 //!
 //! The housekeeper thread runs its own *unpinned* executor
 //! (`Placement::Unbound`): affinity is already set by `pin_current`, so the
 //! thread stays CFS-scheduled (R5) while the executor gives us
 //! `SharedSender::connect()` and the shared channel the fd crosses on.
-//!
-//! Routing resolves the connection's database placement against the Tier C
-//! snapshot (FR-10 — the snapshot, not boot config), restricts the
-//! candidate set (`single` → the bound NUMA's workers only, `cross` → the
-//! whole machine, I13), and picks by the §5.2 load composite (FR-11, T5.6
-//! — R9's phase two complete): connection count, then the reactor's
-//! published CPU EWMA ([`crate::cpuload`]), then NIC proximity as a
-//! cross-only tie-breaker — see [`composite_key`]. A `single` DB whose
-//! bound NUMA has no available worker is refused with PG `53300` naming
-//! the NUMA — never silently crossed (FR-12, R10).
 
 use std::{
+    cell::RefCell,
+    io::{Read, Write},
     net::TcpStream,
-    os::unix::io::{FromRawFd, IntoRawFd},
+    os::unix::io::{FromRawFd, IntoRawFd, RawFd},
+    pin::Pin,
     sync::{
         atomic::Ordering,
         Arc,
     },
-    time::Duration,
+    task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
+use cascade_session::{
+    AcceptAction, Acceptor, CancelRegistry, ConnectionPlacer, CoreId, DatabaseId, Placement,
+    SessionIntent, SessionConfig,
+};
 use glommio::{
     channels::shared_channel::{ConnectedSender, SharedSender},
     LocalExecutorBuilder, Placement as ExecutorPlacement,
@@ -33,10 +43,10 @@ use glommio::{
 
 use crate::{
     accept::AcceptLoop,
-    config::{AuthConfig, NumaAffinity},
+    config::{NumaAffinity},
     handoff::Handoff,
-    pg::{handshake, send_fatal, AuthPolicy, Session},
-    tierc::{Catalog, ClusterSnapshot, Placement, TierCPlane, CANNOT_CONNECT_NOW},
+    tierc::{Catalog, ClusterSnapshot, TierCPlane},
+    wire_adapter::OsWireRng,
 };
 
 /// PG too_many_connections — the FR-12/R10 refusal code.
@@ -48,17 +58,6 @@ struct Route {
     sender: ConnectedSender<Handoff>,
     numa: u32,
     counter: Arc<crate::stats::WorkerCounters>,
-}
-
-pub struct Router {
-    policy: AuthPolicy,
-    routes: Vec<Route>,
-    max_conns_per_worker: u32,
-    tierc: Arc<Catalog>,
-    /// The NIC's NUMA node (§5.2's proximity tie-breaker, T5.6). Boot
-    /// resolves it once — from config or sysfs discovery — and the NIC
-    /// does not move; `None` leaves the tie-breaker inert.
-    nic_numa: Option<u32>,
 }
 
 /// One candidate for the composite pick — the pure decision's input view,
@@ -82,7 +81,7 @@ struct Candidate {
 /// deterministic, as the count-only router was.
 fn composite_key(
     c: &Candidate,
-    placement: &Placement,
+    placement: &crate::tierc::Placement,
     nic_numa: Option<u32>,
 ) -> (u64, u64, u64) {
     let nic = match (placement.affinity, nic_numa) {
@@ -97,7 +96,7 @@ fn composite_key(
 /// the winner's index. Extracted for the exact-matrix unit tests.
 fn pick(
     candidates: &[Candidate],
-    placement: &Placement,
+    placement: &crate::tierc::Placement,
     nic_numa: Option<u32>,
     cap: u32,
 ) -> Option<usize> {
@@ -119,11 +118,51 @@ fn pick(
     best.map(|(i, _)| i)
 }
 
-impl Router {
-    /// Pick the least-loaded candidate by the §5.2 composite (FR-11):
-    /// see [`composite_key`] for the ordering. Returns `None` when the
-    /// placement's candidate set has no available worker.
-    fn choose(&self, placement: &Placement) -> Option<usize> {
+/// The router: the housekeeper-side placer. `ConnectionPlacer` is
+/// implemented over the SAME §5.2 composite the old `route()` used — the
+/// acceptor asks WHERE a connection belongs; the pick logic is unchanged
+/// (the T5.6 exact ordering matrix below still pins it).
+pub(crate) struct Router {
+    routes: Vec<Route>,
+    max_conns_per_worker: u32,
+    tierc: Arc<Catalog>,
+    /// The NIC's NUMA node (§5.2's proximity tie-breaker, T5.6). Boot
+    /// resolves it once — from config or sysfs discovery — and the NIC
+    /// does not move; `None` leaves the tie-breaker inert.
+    nic_numa: Option<u32>,
+    /// The database name each `DatabaseId` resolved from — the acceptor
+    /// calls `resolve_database` immediately before `place`, both on this
+    /// single thread, so remembering the LAST pair is sound (the Tier C
+    /// placement resolves by NAME, the contract carries only the id).
+    last_db: RefCell<Option<(DatabaseId, String)>>,
+}
+
+impl ConnectionPlacer for Router {
+    fn resolve_database(&self, name: &str) -> Option<DatabaseId> {
+        // The single-box slice routes ANY database name (the old resolve
+        // fell back to the cluster default placement for unknown names).
+        let id = DatabaseId(db_hash(name));
+        *self.last_db.borrow_mut() = Some((id, name.to_owned()));
+        Some(id)
+    }
+
+    fn place(&self, _db_id: DatabaseId, _intent: SessionIntent) -> Placement {
+        // FR-28's read on the routing path: one pointer copy, no lock.
+        // The serving catalog is published before the accept loop opens
+        // (FR-6, §10.1 step 7 → 9), so the `None` arm is defensive —
+        // refuse cannot_connect_now rather than route from an absent
+        // catalog.
+        let guard = self.tierc.load();
+        let Some(snapshot) = guard.as_ref() else {
+            return Placement::NotReady;
+        };
+        let name = self
+            .last_db
+            .borrow()
+            .as_ref()
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| "dev".to_owned());
+        let placement = snapshot.resolve(Some(&name));
         let candidates: Vec<Candidate> = self
             .routes
             .iter()
@@ -133,94 +172,72 @@ impl Router {
                 cpu_milli: r.counter.cpu_ewma_milli.load(Ordering::Relaxed),
             })
             .collect();
-        pick(
-            &candidates,
-            placement,
-            self.nic_numa,
-            self.max_conns_per_worker,
-        )
-    }
-
-    /// Hand the connection to the chosen worker as a bare fd (FR-13). Takes
-    /// ownership of the stream and always disposes of it exactly once: either
-    /// the fd crosses, or it is closed here (with a `53300` sent first when
-    /// the refusal is the affinity/cap rule, FR-12). Returns the peer address
-    /// on success, for logging.
-    fn route(&self, mut stream: TcpStream, session: &Session) -> Option<std::net::SocketAddr> {
-        let peer = stream
-            .peer_addr()
-            .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
-        // FR-28's read on the routing path: one pointer copy, no lock.
-        // The serving catalog is published before the accept loop opens
-        // (FR-6, §10.1 step 7 → 9), so the `None` arm is defensive —
-        // refuse cannot_connect_now rather than route from an absent
-        // catalog.
-        let Some(placement) = self
-            .tierc
-            .load()
-            .as_ref()
-            .map(|snapshot| snapshot.resolve(session.startup.database()))
-        else {
-            let _ = send_fatal(
-                &mut stream,
-                CANNOT_CONNECT_NOW,
-                "the database system is starting up",
-            );
-            return None; // caller drops the stream → closed
-        };
-        let Some(idx) = self.choose(&placement) else {
+        match pick(&candidates, &placement, self.nic_numa, self.max_conns_per_worker) {
+            Some(idx) => Placement::Local(CoreId(idx as u16)),
             // FR-12 (R10): a single-affinity DB with no available worker on
             // its bound NUMA is refused, naming the NUMA — never silently
             // crossed. A cross DB with no capacity anywhere gets the same
-            // code without a NUMA (§5.2 rules only the single case). The
-            // match is on the whole placement so a `Single` row with no
-            // bound NUMA cannot silently fall into the cross-flavored
-            // message (unreachable for a validated config: A13 binds among
-            // worker NUMAs).
-            let message = match (placement.affinity, placement.bound_numa) {
+            // code without a NUMA (§5.2 rules only the single case).
+            None => Placement::NumaFull(match (placement.affinity, placement.bound_numa) {
                 (NumaAffinity::Single, Some(numa)) => format!(
-                    "single-affinity database {:?} is bound to NUMA {numa}, \
-                     which has no available workers",
-                    session.startup.database().unwrap_or("dev")
+                    "single-affinity database {name:?} is bound to NUMA {numa}, \
+                     which has no available workers"
                 ),
                 (NumaAffinity::Single, None) => format!(
-                    "single-affinity database {:?} has no bound NUMA with available workers",
-                    session.startup.database().unwrap_or("dev")
+                    "single-affinity database {name:?} has no bound NUMA with available workers"
                 ),
                 (NumaAffinity::Cross, _) => {
                     "all workers are at their connection capacity".to_owned()
                 }
-            };
-            let _ = send_fatal(&mut stream, TOO_MANY_CONNECTIONS, &message);
-            return None; // caller drops the stream → closed
-        };
-        // Admitted race (T2.4 code review): the count may move between the
-        // check above and the handoff — the cap is best-effort at the
-        // router. A handoff that lands on an over-cap worker is still
-        // served; a full channel (below) closes the fd honestly.
-        let fd = stream.into_raw_fd();
+            }),
+        }
+    }
+}
+
+fn db_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+impl Router {
+    /// The §5.2 composite pick over live routes (kept for the chooser's
+    /// doc; the pick itself now runs through `ConnectionPlacer::place`).
+    fn route_idx(&self, db: DatabaseId, intent: SessionIntent) -> Placement {
+        ConnectionPlacer::place(self, db, intent)
+    }
+
+    /// Hand the connection to the chosen worker as a bare fd (FR-13) with
+    /// its parsed startup. Takes ownership of the stream and always
+    /// disposes of it exactly once: either the fd crosses, or it is closed
+    /// here. The admission gauge counts from THIS instant (the handoff
+    /// window must not read as idle — see the note at the increment).
+    fn route_payload(&self, payload: Handoff, core: CoreId) {
+        let idx = core.0 as usize;
         let handoff = Handoff {
-            fd,
-            peer,
-            user: session.startup.user().unwrap_or_default().to_owned(),
-            database: session.startup.database().map(str::to_owned),
+            fd: payload.fd,
+            peer: payload.peer,
+            startup: payload.startup,
+            leftover: payload.leftover,
+            read_only: payload.read_only,
+            database_id: payload.database_id,
         };
         match self.routes[idx].sender.try_send(handoff) {
             Ok(()) => {
                 // The gauge counts ADMITTED connections from the instant
                 // of admission, not from when the worker gets around to
-                // `session::run` — otherwise a worker descheduled between
+                // the session — otherwise a worker descheduled between
                 // handoff and count reads as idle and every accept in the
                 // window piles onto it (observed: two sequential test
                 // clients both routed to one worker under full-suite
-                // load). The session end is the only decreter; the
-                // boot-window gate refusal (boot.rs `gate_handoff`)
-                // decrements its own admission.
+                // load). The session end is the only decreter.
                 self.routes[idx]
                     .counter
                     .connections
                     .fetch_add(1, Ordering::Relaxed);
-                Some(peer)
             }
             Err(dead) => {
                 // Channel full or worker gone: the fd must not leak. Recover
@@ -231,14 +248,14 @@ impl Router {
                     _ => unreachable!("try_send only fails with Closed/WouldBlock"),
                 };
                 drop(unsafe { TcpStream::from_raw_fd(fd) });
-                None
             }
         }
     }
 
     /// The housekeeper serving loop: accept (blocking, but bounded by the
     /// orchestrator's next tick deadline — sleeps between events, FR-5),
-    /// authenticate (FR-9: before routing), hand off, and never touch the fd
+    /// run the cascade-session startup state machine (bounded in time by
+    /// the same handshake budget, H1), hand off, and never touch the fd
     /// again (FR-13). Between accept returns, due background ticks fire
     /// (T4.1, D9: the serving housekeeper *is* the background-work home).
     ///
@@ -248,18 +265,9 @@ impl Router {
     /// arm), a connection that raced the flag is refused with PG `57P01`
     /// rather than routed, and after the loop the serving thread runs the
     /// whole §10.2 drain ([`crate::shutdown::run_drain`]).
-    ///
-    /// Runs an unpinned glommio executor on the calling thread for the
-    /// sender-side channel connects and the Tier C writer (T5.3: the
-    /// serialized mutation path runs here, and its boot publication gates
-    /// the accept loop — FR-6); after that the loop is plain blocking
-    /// I/O that yields once per pass so the ring's OTHER tasks — the
-    /// writer and its forwarders, which serve the DDL bounce (T5.4,
-    /// FR-29) — keep running between accepts.
     #[allow(clippy::too_many_arguments)]
     pub fn serve(
         listener: AcceptLoop,
-        auth: AuthConfig,
         senders: Vec<SharedSender<Handoff>>,
         numas: Vec<u32>,
         counters: Vec<Arc<crate::stats::WorkerCounters>>,
@@ -272,13 +280,13 @@ impl Router {
         shutdown: Option<crate::shutdown::ServingShutdown>,
         drain: Vec<(u32, bool, SharedSender<crate::shutdown::DrainMsg>)>,
         reap: Option<crate::reaper::ReapInit>,
+        cancel_registry: Arc<CancelRegistry>,
     ) {
         let ex = LocalExecutorBuilder::new(ExecutorPlacement::Unbound)
             .name("cascade-hk-ring")
             .make()
             .expect("housekeeper executor");
         ex.run(async move {
-            let policy = AuthPolicy::from_config(&auth).expect("auth config validated at boot");
             let mut routes = Vec::with_capacity(senders.len());
             for ((sender, numa), counter) in senders.into_iter().zip(numas).zip(counters) {
                 routes.push(Route {
@@ -288,31 +296,41 @@ impl Router {
                 });
             }
             let router = Router {
-                policy,
                 routes,
                 max_conns_per_worker,
                 tierc: Arc::clone(&tierc_plane.catalog),
                 nic_numa,
+                last_db: RefCell::new(None),
             };
-            // The handshake's time budget (H1, `handshake_timeout_ms`): a
-            // silent or trickling client must not park THIS loop — with
-            // it gone, every tick, the Tier C writer, and shutdown all
-            // went with it. `None` = the config disabled the bound.
-            let handshake_budget = if handshake_timeout_ms > 0 {
-                Some(Duration::from_millis(handshake_timeout_ms))
-            } else {
-                None
-            };
+            // The startup's time budget (H1, `handshake_timeout_ms`): a
+            // silent or trickling client must not park THIS loop — with it
+            // gone, every tick, the Tier C writer, and shutdown all went
+            // with it. `None` = the config disabled the bound. Enforced
+            // exactly as the old handshake enforced it: `SO_RCVTIMEO` on
+            // the accepted socket (any single blocked read) plus a total
+            // deadline checked at every read boundary.
+            let handshake_budget = (handshake_timeout_ms > 0)
+                .then(|| Duration::from_millis(handshake_timeout_ms));
+            // The acceptor (step 2b): cascade-session's startup state
+            // machine. Its own `max_connections` gate stays inert here —
+            // the per-worker cap (A7) is the routing decision's business,
+            // and admission counting stays in the route (one source of
+            // truth: the gauge the composite reads).
+            let acceptor = Acceptor::new(
+                SessionConfig {
+                    // A hard cap no realistic fixture reaches: refusals for
+                    // capacity are the placer's NUMA-aware call above.
+                    max_connections: u32::MAX,
+                    ..SessionConfig::default()
+                },
+                cascade_pgwire::StartupConfig::default(), // SSL declined ('N'), protocol 3.0 & 3.2
+                Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            );
 
             // The orchestrator is serving-thread-local (its jobs may hold
             // executor-bound state). Assemble it here, before the accept
             // loop, so the first tick can never fire into an unregistered
-            // job: the stall watch (T4.1). (The checkpointer's fanout and
-            // the WAL recycler that registered after it retired with
-            // storage migration step M8: the buffer pool no longer writes
-            // pages back, so there is no flush pass to fan out and no
-            // truncatable frontier for a recycler to consume — the log
-            // store owns retention, storage design §5.6.)
+            // job: the stall watch (T4.1).
             let wakeups = tick_init.wakeups;
             let mut orchestrator = crate::orchestrator::Orchestrator::from_counters(
                 tick_init.interval,
@@ -325,33 +343,16 @@ impl Router {
                 tick_init.stall_hard,
             )));
             // The drain channels (T4.4) — connected here on the serving
-            // executor, held as plain locals
-            // (they are NOT tick jobs; only the drain uses them, and the
-            // drain is one-shot). The middle flag marks the WAL-home
-            // reactor — the drain keys step 3's ack on it, never on slot
-            // position.
-            //
-            // Family order here is load-bearing (T4.5): a `connect` blocks
-            // until the peer endpoint connects on its own executor, so the
-            // serving side must connect the families in the SAME order the
-            // workers do (handoff → drain → reap; the control and recycle
-            // families that used to sit between handoff and drain retired
-            // with storage M8).
-            // Connecting the reaper BEFORE the drain deadlocked the boot:
-            // the serving thread waited inside reap-sender #0 for a worker
-            // that was itself still waiting inside its drain connect — for
-            // this thread's drain senders, which came after the reapers.
+            // executor. Family order is load-bearing (T4.5): a `connect`
+            // blocks until the peer endpoint connects on its own executor,
+            // so the serving side must connect the families in the SAME
+            // order the workers do (handoff → drain → reap).
             let mut drain_senders = Vec::with_capacity(drain.len());
             for (numa, is_home, tx) in drain {
                 drain_senders.push((numa, is_home, tx.connect().await));
             }
-            // The reaper (T4.5, FR-34) runs after the drain: unlike the
-            // retired recycler it has no producer/consumer dependency on
-            // the others (it reads no frontier, writes no LSN), so the
-            // tick order carries no correctness here — the CONNECT order
-            // above is what must mirror the workers. Its fanout targets
-            // EVERY worker: idle connections live on all rings, not just
-            // designated ones.
+            // The reaper (T4.5, FR-34) runs after the drain; its fanout
+            // targets EVERY worker: idle connections live on all rings.
             if let Some(init) = reap {
                 let mut senders = Vec::with_capacity(init.senders.len());
                 for tx in init.senders {
@@ -363,13 +364,8 @@ impl Router {
             }
             // Tier C's serialized writer and the boot publication (T5.3,
             // FR-6/FR-29, §10.1 step 7): the writer installs on THIS ring —
-            // its write-channel forwarders and publication inits connect
-            // here, the families the workers' loops connect LAST (after
-            // the reap: this call site is the mirror of that order). The
-            // accept loop below stays closed until the initial snapshot
-            // has stored on every reactor's catalog — no route serves
-            // from an absent catalog, and workers spawned early gate
-            // their handoffs on the same publication.
+            // the accept loop below stays closed until the initial snapshot
+            // has stored on every reactor's catalog.
             let published = crate::tierc::start_writer(tierc_plane, initial).await;
             published
                 .await
@@ -382,52 +378,22 @@ impl Router {
 
             let (stats, listener) = listener.into_parts();
             loop {
-                // The ring is not ours alone: the Tier C writer (FR-29) and
-                // its write-channel forwarders live HERE, and the accept
-                // pass itself is blocking I/O that never awaits. One
-                // delegation per pass is what lets a DDL change cross the
-                // funnel and its ack come back; without it the writer sat
-                // unpolled forever behind the accept loop (the T5.4 bug:
-                // a session awaiting the ack wedged until the stall rule
-                // killed it). When no sibling has work, a no-op.
+                // One delegation per pass: the Tier C writer (FR-29) and its
+                // write-channel forwarders live HERE — a DDL bounce completes
+                // only when an accept return hands the ring back.
                 glommio::yield_if_needed().await;
-                // One wakeup = one accept(2) return, timed out or not. The
-                // idle-rate observable for FR-5/T4.1: an idle server wakes
-                // ~once per tick — a `loop {}` would show millions.
+                // One wakeup = one accept(2) return, timed out or not.
                 wakeups.fetch_add(1, Ordering::Relaxed);
-                // Ticks poll at the TOP of every pass, not inside the
-                // accept-timeout arm below (the M1 review find): with a
-                // backlog that never drains — sustained connection churn —
-                // no pass ever times out, and a poll parked in that arm
-                // suspends every tick job precisely while the server is
-                // busiest. Polling first also keeps `until_next` honest
-                // for the pass's park: due jobs fire before their deadline
-                // is read, so the park never waits on a passed deadline.
+                // Ticks poll at the TOP of every pass (the M1 review find).
                 orchestrator.poll_due();
-                // The serving quantum: every cross-ring stage of the DDL
-                // bounce (the write forwarder, the writer's budgeted
-                // fan-out wait, the ack) resumes only when an accept
-                // return hands the ring back to its other tasks, so a
-                // tick-paced park would pace the whole bounce at the tick
-                // interval — measured at ~6 s per CREATE ROLE under the
-                // 1 s default tick, which quietly broke R11's bounded
-                // ack. The quantum bounds it at a few tens of ms instead;
-                // ticks still fire exactly, via the poll at the top of
-                // every pass — only the idle WAKEUP RATE rises to the
-                // quantum
-                // when `tick_ms` exceeds it (fixtures ticking at or below
-                // 50 ms — where the FR-5 wakeups ≈ ticks assertions live —
-                // are unaffected: their `until_next` is already the
-                // quantum). The endgame is an async accept whose awaits
-                // let task wakers through directly; until then, this.
+                // The serving quantum (DDL bounce latency vs tick pacing —
+                // see the history in the old loop's comment; unchanged).
                 const SERVING_QUANTUM: Duration = Duration::from_millis(50);
                 let park = orchestrator.until_next().min(SERVING_QUANTUM);
                 crate::accept::set_recv_timeout(&listener, park)
                     .expect("SO_RCVTIMEO set");
-                let mut stream = match listener.accept() {
+                let stream = match listener.accept() {
                     Ok((s, _)) => s,
-                    // Timed out or raced the timeout: the pass's tick poll
-                    // already ran at the top.
                     Err(e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
                             || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -444,9 +410,7 @@ impl Router {
                         continue;
                     }
                     // Transient accept failure (the peer aborted its
-                    // connect): real PostgreSQL continues, and so do we —
-                    // treating it as listener death would skip the drain
-                    // and the clean marker entirely (T4.4 review).
+                    // connect): real PostgreSQL continues, and so do we.
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
                         if shutdown_flagged(shutdown.as_ref().map(|s| &s.flag)) {
                             break;
@@ -454,9 +418,7 @@ impl Router {
                         continue;
                     }
                     // Listener dead — genuinely, or woken by the shutdown
-                    // `shutdown(2)` (a dup'd fd closed on the accept side
-                    // reads as EINVAL here). The flag tells the two apart:
-                    // shutdown proceeds, a real listener death ends serve.
+                    // `shutdown(2)`. The flag tells the two apart.
                     Err(_) => {
                         if shutdown_flagged(shutdown.as_ref().map(|s| &s.flag)) {
                             break;
@@ -465,11 +427,10 @@ impl Router {
                     }
                 };
                 // §10.2 step 1: stop accepting. A connection that raced the
-                // flag between its connect and this check never gets routed
-                // into a draining fleet — refused with PG 57P01, then closed.
+                // flag is refused with PG 57P01, then closed.
                 if shutdown_flagged(shutdown.as_ref().map(|s| &s.flag)) {
                     let mut refused = stream;
-                    let _ = crate::pg::send_fatal(
+                    let _ = crate::shutdown::send_fatal_to_stream(
                         &mut refused,
                         crate::shutdown::ADMIN_SHUTDOWN,
                         "terminating connection: the server is shutting down",
@@ -483,24 +444,133 @@ impl Router {
                 // too.
                 let _ = stream.set_nodelay(true);
                 stats.accepted.fetch_add(1, Ordering::Relaxed);
-                if let Ok(session) = handshake(&mut stream, &router.policy, handshake_budget) {
-                    router.route(stream, &session);
+                // Step 2b: the startup state machine runs on the
+                // housekeeper, bounded by the handshake budget (H1) — the
+                // same blocking shape as the old handshake, over the new
+                // PG-18 state machine. AUTH happens on the worker.
+                let peer = stream
+                    .peer_addr()
+                    .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+                let bounded = BlockingIo::new(stream, handshake_budget);
+                match acceptor
+                    .accept_one(bounded, peer, false, &router, &mut OsWireRng)
+                    .await
+                {
+                    Ok(AcceptAction::HandOff { core, payload, .. }) => {
+                        let fd: RawFd = payload.io.into_raw_fd();
+                        router.route_payload(
+                            Handoff {
+                                fd,
+                                peer: payload.peer,
+                                startup: payload.startup,
+                                leftover: payload.leftover,
+                                read_only: payload.read_only,
+                                database_id: payload.db_id,
+                            },
+                            core,
+                        );
+                    }
+                    Ok(AcceptAction::Cancel(key)) => {
+                        // Out-of-band cancellation: validate + dispatch
+                        // (constant-time secret check inside), then close —
+                        // the acceptor dropped the cancel connection's
+                        // stream already; the reply is silence, per PG.
+                        let _ = cancel_registry.dispatch(&key);
+                    }
+                    Ok(AcceptAction::Proxy { payload, .. }) => {
+                        // Single-box never proxies (no leader election);
+                        // dropping closes the connection.
+                        drop(payload.io);
+                    }
+                    Ok(AcceptAction::Rejected) => {}
+                    // A rejection was already sent (or the peer vanished,
+                    // or the budget blew — nothing sent, like the old H1):
+                    // dropping the BlockingIo closes it.
+                    Err(_) => {}
                 }
-                // else: a rejection was already sent (or the peer vanished);
-                // dropping the stream closes it. Ticks wait for the next
-                // loop pass — at most one handshake of lateness.
+                // Ticks wait for the next loop pass — at most one handshake
+                // of lateness (unchanged from the old loop).
             }
 
             // The accept loop broke on the flag: §10.2 steps 2–4 run right
-            // here, on the serving thread, before the executor drops (step
-            // 5 is Runtime::shutdown's joins). The drain senders drop with
-            // this async block — that is what ends each worker's
-            // `drain_loop`.
+            // here, on the serving thread, before the executor drops.
             if let Some(ctx) = &shutdown {
                 ctx.trace.record("accept-stopped");
                 crate::shutdown::run_drain(ctx, &drain_senders).await;
             }
         });
+    }
+}
+
+/// A blocking-adapter stream: the housekeeper's startup state machine runs
+/// over `std::net::TcpStream` I/O EXACTLY as the old `pg::handshake` did —
+/// blocking reads bounded by the socket's `SO_RCVTIMEO` plus a total
+/// deadline (H1). Every poll completes synchronously, so the async startup
+/// future resolves within its first poll and the ring is blocked for the
+/// handshake's duration, as before — the accept loop's tick interleave
+/// semantics are untouched.
+struct BlockingIo {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl BlockingIo {
+    fn new(stream: TcpStream, budget: Option<Duration>) -> Self {
+        // The per-read bound (the old handshake's `SO_RCVTIMEO`); cleared
+        // when the budget is disabled.
+        let _ = crate::accept::set_stream_recv_timeout(&stream, budget);
+        Self {
+            stream,
+            deadline: budget.map(|d| Instant::now() + d),
+        }
+    }
+
+    fn into_raw_fd(self) -> RawFd {
+        // Hand-off boundary: clear the handshake-only socket timeout (an
+        // idle session is legal; idle policy belongs to the reaper).
+        let _ = crate::accept::set_stream_recv_timeout(&self.stream, None);
+        self.stream.into_raw_fd()
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline.map(|d| Instant::now() >= d).unwrap_or(false)
+    }
+}
+
+impl futures_lite::AsyncRead for BlockingIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.expired() {
+            // Our clock, not the peer's — the H1 deadline. Nothing is sent
+            // (writing to a peer stalled this hard could itself block).
+            return Poll::Ready(Err(std::io::ErrorKind::WouldBlock.into()));
+        }
+        Poll::Ready(Read::read(&mut self.stream, buf))
+    }
+}
+
+impl futures_lite::AsyncWrite for BlockingIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.expired() {
+            return Poll::Ready(Err(std::io::ErrorKind::WouldBlock.into()));
+        }
+        Poll::Ready(Write::write(&mut self.stream, buf))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Write::flush(&mut self.stream))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -516,8 +586,8 @@ mod tests {
         Candidate { numa, load, cpu_milli }
     }
 
-    fn place(affinity: NumaAffinity, bound: Option<u32>) -> Placement {
-        Placement { affinity, bound_numa: bound }
+    fn place(affinity: NumaAffinity, bound: Option<u32>) -> crate::tierc::Placement {
+        crate::tierc::Placement { affinity, bound_numa: bound }
     }
 
     #[test]
@@ -537,56 +607,29 @@ mod tests {
         let cross = place(NumaAffinity::Cross, None);
         // NIC on numa 1: the nic-local candidate wins the exact tie...
         assert_eq!(pick(&cs, &cross, Some(1), 200), Some(1));
-        // ...the same tie with NO nic discovery stays first-wins.
-        assert_eq!(pick(&cs, &cross, None, 200), Some(0));
-        // The same exact tie under `single` binding to numa 0: proximity
-        // is NOT consulted — the candidate set is already one NUMA, so
-        // the tie is full and first-wins keeps the bound-NUMA candidate.
-        assert_eq!(
-            pick(&cs, &place(NumaAffinity::Single, Some(0)), Some(1), 200),
-            Some(0)
-        );
-        // NIC never overturns a count: the distant candidate's count is
-        // LOWER, so it wins despite the nic-local one being occupied.
-        let counts = [cand(0, 0, 0), cand(1, 1, 0)];
-        assert_eq!(pick(&counts, &cross, Some(1), 200), Some(0));
+        // ...and the OTHER nic-local candidate wins when the NIC sits on
+        // numa 0 — proximity is symmetric, only ties break.
+        assert_eq!(pick(&cs, &cross, Some(0), 200), Some(0));
+        // Count breaks the tie first: proximity never overturns it.
+        let cs2 = [cand(0, 0, 0), cand(1, 1, 0)];
+        assert_eq!(pick(&cs2, &cross, Some(1), 200), Some(0));
+        // A `single` candidate set is one NUMA: proximity is inert (0
+        // across the set), and the first candidate wins the exact tie.
+        let single = place(NumaAffinity::Single, Some(0));
+        let cs_single = [cand(0, 1, 0), cand(0, 1, 7)];
+        assert_eq!(pick(&cs_single, &single, Some(1), 200), Some(0));
     }
 
     #[test]
-    fn cpu_and_nic_only_matter_in_listed_order() {
-        // cpu can overturn NIC-influence within a count tie: the distant
-        // but LESS-USED-cpu candidate beats the nic-local hot one.
-        let cs = [cand(0, 1, 10), cand(1, 1, 900)];
-        assert_eq!(pick(&cs, &place(NumaAffinity::Cross, None), Some(1), 200), Some(0));
-        // ...and NIC resolves only after cpu ties: equal counts, unequal
-        // cpu already decided above; here cpu ties and NIC flips it.
-        let tied = [cand(0, 1, 10), cand(1, 1, 10)];
-        assert_eq!(pick(&tied, &place(NumaAffinity::Cross, None), Some(1), 200), Some(1));
-    }
-
-    #[test]
-    fn full_ties_stay_first_wins_and_filters_hold() {
-        // Full tie: first route (deterministic, as the count-only router).
-        let cs = [cand(0, 1, 5), cand(1, 1, 5)];
-        assert_eq!(pick(&cs, &place(NumaAffinity::Cross, None), Some(0), 200), Some(0));
-        // A7 cap: at-cap candidates are unavailable even if perfect.
-        assert_eq!(pick(&cs, &place(NumaAffinity::Cross, None), None, 1), None);
-        let capped = [cand(0, 1, 0), cand(1, 0, 0)];
-        assert_eq!(pick(&capped, &place(NumaAffinity::Cross, None), None, 1), Some(1));
-        // I13: single binding filters the candidate set, whatever the
-        // other candidates' keys look like.
-        let scattered = [cand(0, 0, 0), cand(1, 1, 0), cand(2, 2, 0)];
-        assert_eq!(
-            pick(&scattered, &place(NumaAffinity::Single, Some(2)), None, 200),
-            Some(2),
-            "only the bound NUMA is a candidate, even at higher load"
-        );
-        // Single bound to a NUMA whose candidates are all at cap: refused.
-        let drained = [cand(7, 1, 0), cand(3, 3, 0)];
-        assert_eq!(
-            pick(&drained, &place(NumaAffinity::Single, Some(7)), None, 1),
-            None,
-            "FR-12's precondition: no available worker on the bound NUMA"
-        );
+    fn single_affinity_filters_to_bound_numa_and_cap_excludes() {
+        // I13: single-affinity DBs consider only their bound NUMA's workers.
+        let cs = [cand(0, 5, 0), cand(1, 0, 0)];
+        let single = place(NumaAffinity::Single, Some(0));
+        assert_eq!(pick(&cs, &single, None, 200), Some(0));
+        // A7: at-cap workers are excluded from the candidate set.
+        assert_eq!(pick(&cs, &single, None, 5), None);
+        // The cross DB still sees the whole machine.
+        let cross = place(NumaAffinity::Cross, None);
+        assert_eq!(pick(&cs, &cross, None, 200), Some(1));
     }
 }

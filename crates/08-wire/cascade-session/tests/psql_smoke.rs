@@ -6,7 +6,7 @@ use std::{
     net::{TcpListener, TcpStream},
     pin::Pin,
     process::Command,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{Arc, atomic::AtomicU32, atomic::AtomicU64},
     task::{Context, Poll},
     thread,
 };
@@ -112,7 +112,7 @@ impl QueryService for ScriptedQuery {
             is_copy_out: None,
         })
     }
-    fn execute(
+    async fn execute(
         &mut self,
         _ctx: &OpCtx,
         sql: &str,
@@ -164,20 +164,21 @@ impl QueryService for ScriptedQuery {
         }
         Ok(ExecOutcome::Command("OK".into()))
     }
-    fn copy_in_chunk(&mut self, _ctx: &OpCtx, _data: &[u8]) -> SessionResult<()> {
+    async fn copy_in_chunk(&mut self, _ctx: &OpCtx, _data: &[u8]) -> SessionResult<()> {
         Ok(())
     }
-    fn copy_in_finish(&mut self, _ctx: &OpCtx) -> SessionResult<String> {
+    async fn copy_in_finish(&mut self, _ctx: &OpCtx) -> SessionResult<String> {
         Ok("COPY 0".into())
     }
     fn copy_in_abort(&mut self, _ctx: &OpCtx) {}
-    fn begin_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
+    async fn begin_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
         Ok(())
     }
-    fn commit_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
+    async fn commit_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
         Ok(())
     }
-    fn rollback_txn(&mut self, _ctx: &OpCtx) {}
+    async fn rollback_txn(&mut self, _ctx: &OpCtx) {}
+    fn txn_aborted(&mut self, _ctx: &OpCtx) {}
 }
 
 #[test]
@@ -195,7 +196,7 @@ fn real_psql_connects_with_scram_and_runs_queries_and_copy() {
         let (tcp, peer) = listener.accept().unwrap();
         let mut rng = SeededRng::new(2026);
         let live = Arc::new(AtomicU32::new(0));
-        let inflight = Arc::new(AtomicU32::new(0));
+        let inflight = Arc::new(AtomicU64::new(0));
         let cfg = SessionConfig::default();
         let acceptor = Acceptor::new(cfg.clone(), StartupConfig::default(), live);
 
@@ -220,7 +221,7 @@ fn real_psql_connects_with_scram_and_runs_queries_and_copy() {
             let AcceptAction::HandOff {
                 core,
                 payload,
-                conn_guard,
+                conn_guard: _guard,
             } = acceptor
                 .accept_one(TestTcp(tcp), peer, false, &TestPlacer, &mut rng)
                 .await
@@ -228,24 +229,25 @@ fn real_psql_connects_with_scram_and_runs_queries_and_copy() {
             else {
                 panic!("expected HandOff");
             };
+            let _ = _guard;
 
             let (cancel_key, _flag, _cguard) =
                 cancel_reg.register(core, payload.startup.version, &mut rng);
             let mut sess = Session::authenticate_and_start(
                 payload,
                 cfg,
-                conn_guard,
                 inflight,
                 &creds,
                 cancel_key,
                 &mut rng,
+                1,
             )
             .await
             .unwrap()
             .expect("SCRAM auth must succeed");
 
             let mut qs = ScriptedQuery;
-            sess.run(&mut qs, &TestRt).await.unwrap();
+            sess.run(&mut qs, &TestRt, None).await.unwrap();
         });
     });
 

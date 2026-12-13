@@ -233,3 +233,44 @@ mod tests {
         assert_ne!(a, c);
     }
 }
+
+
+/// One user's parsed SCRAM verifier, ready for the exchange — the bridge
+/// between config (`AuthUser.verifier` strings) and the wire adapters.
+#[derive(Debug, Clone)]
+pub struct AuthedUser {
+    pub name: String,
+    pub verifier: ScramVerifier,
+}
+
+/// The authentication policy, built from config once (verifier parse
+/// errors surface at build time, not mid-handshake).
+#[derive(Debug, Clone)]
+pub enum AuthPolicy {
+    /// Dev mode: no credential check (FR-9 allows this in dev config).
+    Trust,
+    ScramSha256(std::collections::HashMap<String, AuthedUser>),
+}
+
+impl AuthPolicy {
+    pub fn from_config(cfg: &crate::config::AuthConfig) -> Result<Self, String> {
+        match cfg.mode {
+            crate::config::AuthMode::Trust => Ok(AuthPolicy::Trust),
+            crate::config::AuthMode::ScramSha256 => {
+                let mut users = std::collections::HashMap::new();
+                for crate::config::AuthUser { name, verifier } in &cfg.users {
+                    let parsed = ScramVerifier::parse(verifier)
+                        .map_err(|e| format!("user {name:?}: {e}"))?;
+                    users.insert(
+                        name.clone(),
+                        AuthedUser {
+                            name: name.clone(),
+                            verifier: parsed,
+                        },
+                    );
+                }
+                Ok(AuthPolicy::ScramSha256(users))
+            }
+        }
+    }
+}

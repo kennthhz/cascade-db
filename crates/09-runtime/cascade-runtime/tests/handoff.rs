@@ -271,17 +271,16 @@ fn capacity_cap_refuses_instead_of_overloading() {
         "first conn counted",
     );
 
-    // Second connection completes the handshake (ReadyForQuery is sent
-    // housekeeper-side, before routing), but the router refuses it with PG
-    // 53300 naming the bound NUMA (FR-12, since T2.4; before that it was a
-    // bare close). The refusal surfaces on the client's next read; the
-    // refused conn is never adopted.
+    // Second connection: the router refuses it with PG 53300 naming the
+    // bound NUMA (FR-12, since T2.4). Step 2b: the refusal surfaces AT
+    // CONNECT — placement runs before authentication (hand-off-before-
+    // auth), so the FATAL answers the startup, not the first statement.
+    // The refused conn is never adopted.
     let url2 = format!("postgres://bob:pw@{addr}/dev");
-    let mut c2 = postgres::Client::connect(&url2, postgres::NoTls)
-        .expect("handshake completes before routing");
-    let err = c2
-        .simple_query("SELECT 1")
-        .expect_err("over-cap connection is refused at first use");
+    let err = match postgres::Client::connect(&url2, postgres::NoTls) {
+        Ok(_) => panic!("over-cap connection must be refused at connect"),
+        Err(e) => e,
+    };
     let db = err.as_db_error().expect("refusal is a PG error");
     assert_eq!(db.code().code(), "53300", "FR-12 refusal code");
     assert!(

@@ -16,6 +16,7 @@
 //! intent (T2.1).
 
 use std::{
+    os::unix::io::FromRawFd,
     collections::{HashMap, HashSet},
     io,
     os::unix::io::RawFd,
@@ -42,7 +43,6 @@ use crate::{
     handoff::Handoff,
     pin::{self, PinError},
     pools::PoolRegistry,
-    router::Router,
     tenant::TenantCounters,
     tierc::{Catalog, ClusterSnapshot, TierCPlane, TIERC_PUBLISH_CAP, TIERC_WRITE_CAP},
     topology::{TopologyError, TopologyProvider},
@@ -755,10 +755,21 @@ impl Runtime {
                 (0..worker_core_count).map(|_| None).collect::<Vec<_>>(),
             ),
         };
+        // Step 2b: one process-wide cancel registry — workers register
+        // each session's key; the housekeeper dispatches CancelRequests
+        // (constant-time secret validation inside).
+        let cancel_registry = cascade_session::CancelRegistry::new(cascade_session::NodeId(0));
+        // Step 2b: the credential source (SCRAM verifiers or trust) parsed
+        // ONCE at boot from the auth config — the old router parsed this
+        // inside serve; workers now need it (authentication lives there).
+        let creds = Arc::new(crate::wire_adapter::RuntimeCredAdapter::from_auth_policy(
+            &crate::scram::AuthPolicy::from_config(&auth).expect("auth config validated at boot"),
+            "18.1",
+        ));
         let housekeepers = spawn_housekeepers(
             cfg,
             listener,
-            auth,
+            Arc::clone(&cancel_registry),
             senders,
             worker_numas.clone(),
             counters.clone(),
@@ -867,13 +878,14 @@ impl Runtime {
             tierc_catalogs,
             &reap_reaped,
             draining,
+            Arc::clone(&creds),
+            Arc::clone(&cancel_registry),
             inflight,
             dev_home,
             &counters,
             &tenant_counters,
             &stalls,
             wal.as_ref(),
-            cfg.batch_rows,
             &pools,
             demo_heap.clone(),
             recovery.map(|p| p.seed_rows.as_slice()).unwrap_or(&[]),
@@ -1181,7 +1193,7 @@ fn abort_housekeepers(housekeepers: Vec<Housekeeper>, flag: &AtomicBool) {
 fn spawn_housekeepers(
     cfg: &RuntimeConfig,
     listener: Option<crate::accept::AcceptLoop>,
-    auth: AuthConfig,
+    cancel_registry: Arc<cascade_session::CancelRegistry>,
     senders: Vec<SharedSender<Handoff>>,
     worker_numas: Vec<u32>,
     counters: Vec<Arc<crate::stats::WorkerCounters>>,
@@ -1214,7 +1226,11 @@ fn spawn_housekeepers(
     });
     let mut serving = match (listener, tick_init, shutdown, drain, reap) {
         (Some(loop_), Some(init), shutdown, drain, reap) => {
-            Some((loop_, auth, senders, worker_numas, counters, tierc_plane, initial, init, shutdown, drain, reap))
+            // Cloned per serving pick: only ONE housekeeper serves (the
+            // take below), but the loop's move closures each need their
+            // own handle.
+            let serving_cancel = Arc::clone(&cancel_registry);
+            Some((loop_, senders, worker_numas, counters, tierc_plane, initial, init, shutdown, drain, reap, serving_cancel))
         }
         _ => None,
     };
@@ -1223,7 +1239,6 @@ fn spawn_housekeepers(
         let body: Box<dyn FnOnce() + Send> = match serving.take() {
             Some((
                 loop_,
-                auth,
                 senders,
                 numas,
                 counters,
@@ -1233,6 +1248,7 @@ fn spawn_housekeepers(
                 shutdown,
                 drain,
                 reap,
+                serving_cancel,
             )) => Box::new(move || {
                 // Pin first; then accept (blocking, bounded by the next
                 // tick deadline — sleeps between events, FR-5) →
@@ -1243,10 +1259,10 @@ fn spawn_housekeepers(
                 // runs the whole §10.2 drain on this same thread before
                 // returning.
                 let _ = tx.send((core, pin::pin_current(core), 0));
-                Router::serve(
-                    loop_, auth, senders, numas, counters, tierc_plane, initial, max_conns,
+                crate::router::Router::serve(
+                    loop_, senders, numas, counters, tierc_plane, initial, max_conns,
                     nic_numa, handshake_timeout_ms, tick_init,
-                    shutdown, drain, reap,
+                    shutdown, drain, reap, serving_cancel,
                 );
             }),
             None => {
@@ -1332,13 +1348,14 @@ fn spawn_workers(
     tierc_catalogs: Vec<Arc<Catalog>>,
     reap_reaped: &Arc<AtomicU64>,
     draining: Arc<AtomicBool>,
+    creds: Arc<crate::wire_adapter::RuntimeCredAdapter>,
+    cancel_registry: Arc<cascade_session::CancelRegistry>,
     inflight: Vec<Arc<AtomicU64>>,
     dev_home: Option<u32>,
     counters: &[Arc<crate::stats::WorkerCounters>],
     tenant_counters: &[Arc<TenantCounters>],
     stalls: &[Arc<ReactorStall>],
     wal: Option<&Arc<WalWriter>>,
-    batch_rows: u32,
     pools: &PoolRegistry,
     demo_heap: Option<Arc<crate::demoheap::DemoHeap>>,
     seed_rows: &[(i32, String)],
@@ -1382,11 +1399,14 @@ fn spawn_workers(
         // consumers again). The acks are the observable — no counter.
         // (The checkpoint and recycle loops that used to sit next to it
         // retired with storage M8.)
-        let task_env = crate::session::SessionEnv {
-            draining: Arc::clone(&draining),
-            inflight: Arc::clone(&inflight),
-        };
         let task_is_home = Some(numa) == dev_home;
+        // Step 2b (wire migration): each worker task holds the credential
+        // source (SCRAM/trust) and the cancel registry handle; the session
+        // task below authenticates HERE (hand-off before auth) and
+        // registers its cancel key on this ring.
+        let task_creds = Arc::clone(&creds);
+        let task_cancel = Arc::clone(&cancel_registry);
+        let task_draining = Arc::clone(&draining);
         let reap_reaped_counter = Arc::clone(reap_reaped);
         let reap_timeout_ms = cfg.idle_reap_ms;
         let task_sample_ms = cfg.load_sample_ms;
@@ -1514,18 +1534,28 @@ fn spawn_workers(
                     // boot publication lands, the refusal answers PG
                     // 57P03 on the wire and closes the fd — the
                     // handoff's ownership ends right here.
-                    let handoff = match crate::tierc::gate_handoff(handoff, &task_catalog) {
-                        Ok(handoff) => handoff,
-                        Err(()) => {
-                            // The router counted this admission; the
-                            // handoff dies here (57P03, the boot window
-                            // before this reactor's catalog lands), so
-                            // the gauge must let it go — the session-end
-                            // decrement will never run for it.
-                            task_counter.connections.fetch_sub(1, Ordering::Relaxed);
-                            continue;
-                        }
+                    let io = unsafe { glommio::net::TcpStream::from_raw_fd(handoff.fd) };
+                    let io = match crate::tierc::gate_handoff_io(io, &task_catalog).await {
+                        Ok(io) => io,
+                        Err(()) => continue,
                     };
+                    // Step 2b: adopt the handoff (parsed startup + pipelined
+                    // leftover bytes), register the cancel key, run
+                    // AUTHENTICATION on this ring, then the session loop
+                    // over the DebugEngine.
+                    let payload = cascade_session::HandoffPayload {
+                        io,
+                        peer: handoff.peer,
+                        tls: None,
+                        channel_binding: None,
+                        startup: handoff.startup,
+                        leftover: handoff.leftover,
+                        db_id: handoff.database_id,
+                        read_only: handoff.read_only,
+                    };
+                    let mut rng = crate::wire_adapter::OsWireRng;
+                    let (cancel_key, cancelled, _cancel_guard) = task_cancel
+                        .register(cascade_session::CoreId(core as u16), payload.startup.version, &mut rng);
                     let counter = task_counter.clone();
                     let tenants = task_tenants.clone();
                     let table = Rc::clone(&table);
@@ -1535,17 +1565,82 @@ fn spawn_workers(
                         .map(|(writer, _)| crate::session::Wal {
                             writer: Arc::clone(writer),
                         });
-                    glommio::spawn_local(crate::session::run(
-                        handoff, table, counter, tenants, wal, heap,
-                        Some(crate::session::Tierc {
-                            write: tierc_write.clone(),
-                            core,
-                            catalog: Arc::clone(&task_catalog),
-                        }),
-                        batch_rows,
-                        task_env.clone(),
-                        task_reap_registry.as_ref().map(Rc::clone),
-                    ))
+                    let creds = task_creds.clone();
+                    let draining = Arc::clone(&task_draining);
+                    let inflight_gauge = Arc::clone(&inflight);
+                    let reap_registry = task_reap_registry.as_ref().map(Rc::clone);
+                    let tierc = crate::debug_engine::Tierc {
+                        write: tierc_write.clone(),
+                        core,
+                        catalog: Arc::clone(&task_catalog),
+                    };
+                    glommio::spawn_local(async move {
+                        // The admission gauge counts from the ROUTER's
+                        // increment; THIS guard is the only decreter and
+                        // lives for the session's whole life inside its
+                        // task — a gate refusal, an auth FATAL, a clean
+                        // exit, a reaper kill, or an unwind all release
+                        // the admission exactly once.
+                        struct ConnDec(Arc<crate::stats::WorkerCounters>);
+                        impl Drop for ConnDec {
+                            fn drop(&mut self) {
+                                self.0.connections.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                        let _conn_dec = ConnDec(Arc::clone(&counter));
+                        // The reaper entry lives for the session's whole
+                        // life; unregistered on every exit, unwind included.
+                        struct ReapUnreg(Rc<crate::reaper::ReapRegistry>, crate::reaper::ConnId);
+                        impl Drop for ReapUnreg {
+                            fn drop(&mut self) {
+                                self.0.unregister(self.1);
+                            }
+                        }
+                        let reap = reap_registry
+                            .as_ref()
+                            .map(|r| {
+                                let id = r.register();
+                                ReapUnreg(Rc::clone(r), id)
+                            });
+                        let session_cfg = cascade_session::SessionConfig::default();
+                        let conn_total =
+                            counter.connections.load(Ordering::Relaxed).min(u32::MAX as u64) as u32;
+                        let session = match cascade_session::Session::authenticate_and_start(
+                            payload,
+                            session_cfg.clone(),
+                            Arc::clone(&inflight_gauge),
+                            creds.as_ref(),
+                            cancel_key,
+                            &mut rng,
+                            conn_total,
+                        )
+                        .await
+                        {
+                            Ok(Some(s)) => s,
+                            // Refused (unknown user 28P01, reserved-band
+                            // 53300) — the FATAL is out, the guard drops
+                            // the admission.
+                            Ok(None) => return,
+                            // Wire failure mid-auth: close.
+                            Err(_) => return,
+                        };
+                        let mut session = session;
+                        let mut engine = crate::debug_engine::DebugEngine::new(
+                            table, counter.clone(), tenants, wal, heap, Some(tierc),
+                        );
+                        let rt = crate::wire_adapter::RuntimeRtAdapter::new(
+                            cascade_session::CoreId(core as u16),
+                            draining,
+                            cancelled,
+                        );
+                        let reap_watch: Option<(&dyn cascade_session::ReapWatch, u64)> =
+                            reap.as_ref().map(|ReapUnreg(r, id)| (&**r as &dyn cascade_session::ReapWatch, *id));
+                        let _ = session.run(&mut engine, &rt, reap_watch).await;
+                        // Session dropped: FR-15's cleanup ran inside run
+                        // (mid-txn abort through the engine's rollback);
+                        // the reap entry and the admission gauge release
+                        // through the guards above.
+                    })
                     .detach();
                 }
             })

@@ -18,6 +18,17 @@ use crate::contracts::{
 
 pub type FakeRowSet = (Vec<FieldDesc>, Vec<Vec<Option<Vec<u8>>>>);
 
+/// The fake engine's transaction status — the ENGINE owns transaction
+/// semantics (25P01/25001/25P02, commit-as-rollback), exactly like the
+/// real DebugEngine in `cascade-runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FakeTxn {
+    #[default]
+    Idle,
+    InTxn,
+    Failed,
+}
+
 #[derive(Default)]
 pub struct FakeQueryService {
     pub schema_ver: u64,
@@ -27,6 +38,13 @@ pub struct FakeQueryService {
     pub fail_copy_in_after: Option<usize>,
     pub rollbacks: usize,
     pub commits: usize,
+    pub txn: FakeTxn,
+}
+
+impl FakeQueryService {
+    fn is_exit_stmt(upper: &str) -> bool {
+        upper == "COMMIT" || upper == "ROLLBACK" || upper == "END"
+    }
 }
 
 impl QueryService for FakeQueryService {
@@ -73,7 +91,7 @@ impl QueryService for FakeQueryService {
         })
     }
 
-    fn execute(
+    async fn execute(
         &mut self,
         _ctx: &OpCtx,
         sql: &str,
@@ -83,9 +101,79 @@ impl QueryService for FakeQueryService {
         cursor_offset: usize,
     ) -> SessionResult<ExecOutcome> {
         if let Some(err) = self.fail_on_sql.get(sql) {
+            // A failing statement aborts the engine's open transaction.
+            if self.txn == FakeTxn::InTxn {
+                self.txn = FakeTxn::Failed;
+            }
             return Err(Box::new(err.clone()));
         }
         let upper = sql.trim().to_ascii_uppercase();
+
+        // Aborted transaction: every statement but COMMIT (as rollback) /
+        // ROLLBACK is refused 25P02 (engine-side, real-PG parity).
+        if self.txn == FakeTxn::Failed && !Self::is_exit_stmt(&upper) {
+            return Err(Box::new(ErrorFields::error(
+                "25P02",
+                "current transaction is aborted, commands ignored until end of transaction block",
+            )));
+        }
+
+        // Transaction control — the engine's to own.
+        if upper == "BEGIN" || upper == "START TRANSACTION" {
+            if self.txn == FakeTxn::InTxn {
+                return Err(Box::new(ErrorFields::error(
+                    "25001",
+                    "there is already a transaction in progress",
+                )));
+            }
+            self.txn = FakeTxn::InTxn;
+            return Ok(ExecOutcome::Txn {
+                committed: true,
+                status: cascade_pgwire::TxnStatus::InTxn,
+                tag: "BEGIN".into(),
+            });
+        }
+        if upper == "COMMIT" || upper == "END" {
+            if self.txn == FakeTxn::Idle {
+                return Err(Box::new(ErrorFields::error(
+                    "25P01",
+                    "there is no transaction in progress",
+                )));
+            }
+            if self.txn == FakeTxn::Failed {
+                // COMMIT acts as ROLLBACK (PG parity).
+                self.txn = FakeTxn::Idle;
+                self.rollbacks += 1;
+                return Ok(ExecOutcome::Txn {
+                    committed: false,
+                    status: cascade_pgwire::TxnStatus::Idle,
+                    tag: "ROLLBACK".into(),
+                });
+            }
+            self.txn = FakeTxn::Idle;
+            self.commits += 1;
+            return Ok(ExecOutcome::Txn {
+                committed: true,
+                status: cascade_pgwire::TxnStatus::Idle,
+                tag: "COMMIT".into(),
+            });
+        }
+        if upper == "ROLLBACK" {
+            if self.txn == FakeTxn::Idle {
+                return Err(Box::new(ErrorFields::error(
+                    "25P01",
+                    "there is no transaction in progress",
+                )));
+            }
+            self.txn = FakeTxn::Idle;
+            self.rollbacks += 1;
+            return Ok(ExecOutcome::Txn {
+                committed: false,
+                status: cascade_pgwire::TxnStatus::Idle,
+                tag: "ROLLBACK".into(),
+            });
+        }
+
         if upper.starts_with("COPY") && upper.contains("FROM STDIN") {
             return Ok(ExecOutcome::CopyIn {
                 format: CopyFormat::Text,
@@ -123,9 +211,12 @@ impl QueryService for FakeQueryService {
         Ok(ExecOutcome::Command("OK".into()))
     }
 
-    fn copy_in_chunk(&mut self, _ctx: &OpCtx, data: &[u8]) -> SessionResult<()> {
+    async fn copy_in_chunk(&mut self, _ctx: &OpCtx, data: &[u8]) -> SessionResult<()> {
         if let Some(limit) = self.fail_copy_in_after {
             if self.copy_in_chunks.len() >= limit {
+                if self.txn == FakeTxn::InTxn {
+                    self.txn = FakeTxn::Failed;
+                }
                 return Err(Box::new(ErrorFields::error(
                     "22P02",
                     "invalid input syntax in COPY",
@@ -136,7 +227,7 @@ impl QueryService for FakeQueryService {
         Ok(())
     }
 
-    fn copy_in_finish(&mut self, _ctx: &OpCtx) -> SessionResult<String> {
+    async fn copy_in_finish(&mut self, _ctx: &OpCtx) -> SessionResult<String> {
         Ok(format!("COPY {}", self.copy_in_chunks.len()))
     }
 
@@ -144,17 +235,27 @@ impl QueryService for FakeQueryService {
         self.copy_in_chunks.clear();
     }
 
-    fn begin_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
+    async fn begin_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
         Ok(())
     }
 
-    fn commit_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
+    async fn commit_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
         self.commits += 1;
         Ok(())
     }
 
-    fn rollback_txn(&mut self, _ctx: &OpCtx) {
+    /// The FR-15 abandon path: a disconnect/drain/reaper mid-txn rolls back.
+    async fn rollback_txn(&mut self, _ctx: &OpCtx) {
+        self.txn = FakeTxn::Idle;
         self.rollbacks += 1;
+    }
+
+    /// The session refused a statement by its own rules while a transaction
+    /// was open — the engine's transaction enters the aborted state.
+    fn txn_aborted(&mut self, _ctx: &OpCtx) {
+        if self.txn == FakeTxn::InTxn {
+            self.txn = FakeTxn::Failed;
+        }
     }
 }
 
@@ -180,7 +281,7 @@ impl ConnectionPlacer for FakePlacer {
     }
 
     fn place(&self, _db_id: DatabaseId, _intent: SessionIntent) -> Placement {
-        self.placement
+        self.placement.clone()
     }
 }
 

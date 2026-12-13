@@ -4,11 +4,11 @@ pub mod copy;
 pub mod extended;
 pub mod simple;
 
-use cascade_pgwire::{BackendMsg, ErrorFields, FormatCode, PgConnection, WireError};
+use cascade_pgwire::{BackendMsg, ErrorFields, FormatCode, PgConnection, TxnStatus, WireError};
 use futures_lite::{AsyncRead, AsyncWrite};
 
 use crate::{
-    contracts::{ExecOutcome, SessionResult, SessionRt},
+    contracts::{ExecOutcome, QueryService, SessionResult, SessionRt},
     state::SessionState,
 };
 
@@ -57,6 +57,11 @@ pub async fn emit_exec_outcome<S: AsyncRead + AsyncWrite + Unpin>(
                 conn.queue(&BackendMsg::CommandComplete(tag))?;
             }
         }
+        // Transaction outcomes are emitted by `apply_txn_outcome` (which
+        // also mirrors session state) — never through this path.
+        ExecOutcome::Txn { tag, .. } => {
+            conn.queue(&BackendMsg::CommandComplete(tag))?;
+        }
         ExecOutcome::Command(tag) => {
             conn.queue(&BackendMsg::CommandComplete(tag))?;
         }
@@ -102,6 +107,44 @@ pub fn emit_guc_diffs<S: AsyncRead + AsyncWrite + Unpin>(
         conn.queue(&BackendMsg::ParameterStatus { name, value })?;
     }
     Ok(())
+}
+
+/// Mirrors an engine-reported transaction outcome into session state: the new
+/// status, non-`WITH HOLD` portal cleanup when the transaction ends, and the
+/// GUC stack's commit/rollback diffs (emitted as `ParameterStatus`).
+/// The session layer refused a statement by its own rules while a
+/// transaction was open: the session's status enters `FailedTxn` AND the
+/// engine's transaction enters its aborted state, so a later `COMMIT`
+/// (as-rollback) or `ROLLBACK` lands on a consistent engine view.
+pub fn abort_txn_locally<Q: QueryService>(
+    state: &mut SessionState,
+    query: &mut Q,
+) {
+    if state.txn_status == TxnStatus::InTxn {
+        state.txn_status = TxnStatus::FailedTxn;
+        query.txn_aborted(&state.ctx);
+    }
+}
+
+pub fn apply_txn_outcome<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: &mut PgConnection<S>,
+    state: &mut SessionState,
+    committed: bool,
+    status: TxnStatus,
+    tag: &str,
+) -> Result<(), WireError> {
+    let diffs = match (state.txn_status, status, committed) {
+        // A transaction actually ended: drive the GUC stack by HOW it ended.
+        (_, TxnStatus::Idle, true) => state.gucs.on_commit(),
+        (_, TxnStatus::Idle, false) => state.gucs.on_rollback(),
+        _ => Vec::new(),
+    };
+    emit_guc_diffs(conn, diffs)?;
+    if status == TxnStatus::Idle && state.txn_status != TxnStatus::Idle {
+        state.prepared.close_transaction_portals();
+    }
+    state.txn_status = status;
+    conn.queue(&BackendMsg::CommandComplete(tag.to_owned()))
 }
 
 /// Handles session-level commands (`DISCARD ALL`, `RESET ALL`, `DEALLOCATE ALL`) if matched.

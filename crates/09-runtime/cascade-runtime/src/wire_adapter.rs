@@ -1,8 +1,12 @@
-//! Step 2a adapters bridging `cascade-session` (`08-wire`) boundary contracts
-//! to `cascade-runtime`'s existing Tier C catalog, auth policy, and drain/reaper hooks.
+//! Step 2b adapters bridging `cascade-session` (`08-wire`) boundary contracts
+//! to `cascade-runtime`'s existing Tier C catalog, auth policy, and
+//! drain/reaper/cancel signals.
+//!
+//! The PLACEMENT half of `ConnectionPlacer` lives in the router (it owns the
+//! routes and the §5.2 composite pick); this module carries the credential
+//! and runtime-hook halves.
 
 use std::{
-    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -10,106 +14,90 @@ use std::{
     time::Instant,
 };
 
-use cascade_pgwire::{ErrorFields, FieldDesc, FormatCode, ScramVerifier};
-use cascade_session::{
-    ConnectionPlacer, CoreId, CredentialSource, DatabaseId, ExecOutcome, OpCtx, ParsedPlan,
-    Placement, QueryService, RoleRecord, RoleSecret, SessionIntent, SessionResult, SessionRt,
-};
+use cascade_pgwire::ScramVerifier;
+use cascade_session::{CoreId, CredentialSource, DatabaseId, RoleRecord, RoleSecret, SessionRt};
 
-use crate::{pg::AuthPolicy, tierc::Catalog};
+use crate::scram::AuthPolicy;
 
 /// Bridges `cascade-runtime`'s `AuthPolicy` to `cascade_session::CredentialSource`.
+/// Trust mode admits EVERY user (dev mode, FR-9); SCRAM mode admits only the
+/// configured verifiers. An unknown user in SCRAM mode returns `None`, which
+/// the session layer answers with the mock SCRAM exchange + `28P01`
+/// (enumeration resistance — real PostgreSQL's behavior for SCRAM).
 pub struct RuntimeCredAdapter {
-    roles: HashMap<String, RoleRecord>,
+    roles: std::collections::HashMap<String, RoleRecord>,
+    trust: bool,
+    server_version: String,
 }
 
 impl RuntimeCredAdapter {
     pub fn from_auth_policy(policy: &AuthPolicy, server_version: impl Into<String>) -> Self {
         let ver = server_version.into();
-        let mut roles = HashMap::new();
-        if let AuthPolicy::ScramSha256(users) = policy {
-            for u in users.values() {
-                let verifier = ScramVerifier {
-                    iterations: u.verifier.iters,
-                    salt: u.verifier.salt.clone(),
-                    stored_key: u.verifier.stored_key,
-                    server_key: u.verifier.server_key,
-                };
-                roles.insert(
-                    u.name.clone(),
-                    RoleRecord {
-                        secret: RoleSecret::Scram(verifier),
-                        is_superuser: true,
-                        is_monitor: true,
-                        server_version: ver.clone(),
-                    },
-                );
+        let mut roles = std::collections::HashMap::new();
+        let mut trust = false;
+        match policy {
+            AuthPolicy::Trust => trust = true,
+            AuthPolicy::ScramSha256(users) => {
+                for u in users.values() {
+                    let verifier = ScramVerifier {
+                        iterations: u.verifier.iters,
+                        salt: u.verifier.salt.clone(),
+                        stored_key: u.verifier.stored_key,
+                        server_key: u.verifier.server_key,
+                    };
+                    roles.insert(
+                        u.name.clone(),
+                        RoleRecord {
+                            secret: RoleSecret::Scram(verifier),
+                            is_superuser: true,
+                            is_monitor: true,
+                            server_version: ver.clone(),
+                        },
+                    );
+                }
             }
         }
-        Self { roles }
+        Self {
+            roles,
+            trust,
+            server_version: ver,
+        }
     }
 }
 
 impl CredentialSource for RuntimeCredAdapter {
     fn lookup_role(&self, _db_id: DatabaseId, user: &str) -> Option<RoleRecord> {
-        self.roles.get(user).cloned()
+        if let Some(r) = self.roles.get(user) {
+            return Some(r.clone());
+        }
+        self.trust.then(|| RoleRecord {
+            secret: RoleSecret::Trust,
+            is_superuser: true,
+            is_monitor: true,
+            server_version: self.server_version.clone(),
+        })
     }
 }
 
-/// Bridges `cascade-runtime`'s Tier C `Catalog` to `cascade_session::ConnectionPlacer`.
-pub struct RuntimePlacerAdapter {
-    catalog: Arc<Catalog>,
-    default_core: CoreId,
-}
-
-impl RuntimePlacerAdapter {
-    pub fn new(catalog: Arc<Catalog>, default_core: CoreId) -> Self {
-        Self {
-            catalog,
-            default_core,
-        }
-    }
-}
-
-impl ConnectionPlacer for RuntimePlacerAdapter {
-    fn resolve_database(&self, name: &str) -> Option<DatabaseId> {
-        let snap = self.catalog.load();
-        if snap.is_none() {
-            // Boot gate: let `place()` return `Placement::NotReady` (57P03).
-            return Some(DatabaseId(0));
-        }
-        // Deterministic hash of database name -> DatabaseId for single-box routing.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in name.as_bytes() {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        Some(DatabaseId(h))
-    }
-
-    fn place(&self, _db_id: DatabaseId, _intent: SessionIntent) -> Placement {
-        if self.catalog.load().is_none() {
-            return Placement::NotReady;
-        }
-        Placement::Local(self.default_core)
-    }
-}
-
-/// Bridges `cascade-runtime`'s drain flag, reaper flag, and monotonic clock to `SessionRt`.
+/// Bridges `cascade-runtime`'s drain flag, cancel flag, and monotonic clock
+/// to `SessionRt` — one instance per SESSION (the cancel flag is the
+/// session's own `CancelRegistry` slot). `is_reaped` composes the cancel
+/// flag: a dispatched `CancelRequest` closes the session through the same
+/// silent-exit path as a reaper condemnation.
 pub struct RuntimeRtAdapter {
     core: CoreId,
     boot: Instant,
     draining: Arc<AtomicBool>,
-    reaped: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl RuntimeRtAdapter {
-    pub fn new(core: CoreId, draining: Arc<AtomicBool>, reaped: Arc<AtomicBool>) -> Self {
+    pub fn new(core: CoreId, draining: Arc<AtomicBool>, cancelled: Arc<AtomicBool>) -> Self {
         Self {
             core,
             boot: Instant::now(),
             draining,
-            reaped,
+            cancelled,
         }
     }
 }
@@ -132,120 +120,60 @@ impl SessionRt for RuntimeRtAdapter {
     }
 
     fn is_reaped(&self) -> bool {
-        self.reaped.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     fn record_phase(&self, _phase: &'static str) {}
 }
 
-/// Minimal `QueryService` adapter over `cascade-runtime`'s debug SQL parser (`crate::sql`).
-#[derive(Default)]
-pub struct RuntimeDebugQueryAdapter {
-    rows: Vec<(i32, String)>,
-}
+/// Fills `WireRng` requests from the OS entropy source — production
+/// cancel secrets and MD5 salts are non-deterministic. (Deterministic
+/// seeds belong to `cascade-sim`, a later wiring.)
+pub struct OsWireRng;
 
-impl QueryService for RuntimeDebugQueryAdapter {
-    fn schema_version(&self, _db_id: DatabaseId) -> u64 {
-        1
+impl cascade_pgwire::WireRng for OsWireRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        use rand::RngCore;
+        rand::rngs::OsRng.fill_bytes(dest);
     }
-
-    fn parse(
-        &mut self,
-        _ctx: &OpCtx,
-        sql: &str,
-        client_param_types: &[u32],
-    ) -> SessionResult<ParsedPlan> {
-        let upper = sql.trim().to_ascii_uppercase();
-        Ok(ParsedPlan {
-            param_types: client_param_types.to_vec(),
-            fields: vec![],
-            schema_version: 1,
-            is_write: upper.starts_with("INSERT")
-                || upper.starts_with("UPDATE")
-                || upper.starts_with("DELETE"),
-            is_non_transactional: upper.starts_with("CREATE DATABASE")
-                || upper.starts_with("DROP DATABASE"),
-            is_copy_in: None,
-            is_copy_out: None,
-        })
-    }
-
-    fn execute(
-        &mut self,
-        _ctx: &OpCtx,
-        sql: &str,
-        _params: &[Option<Vec<u8>>],
-        _result_formats: &[FormatCode],
-        _max_rows: u32,
-        _cursor_offset: usize,
-    ) -> SessionResult<ExecOutcome> {
-        let s = sql.trim();
-        if s.eq_ignore_ascii_case("SELECT 1") {
-            return Ok(ExecOutcome::Rows {
-                fields: vec![FieldDesc {
-                    name: "?column?".into(),
-                    table_oid: 0,
-                    column_attnum: 0,
-                    type_oid: 23,
-                    type_size: 4,
-                    type_mod: -1,
-                    format: FormatCode::Text,
-                }],
-                rows: vec![vec![Some(b"1".to_vec())]],
-                suspended: false,
-                tag: "SELECT 1".into(),
-            });
-        }
-        Err(Box::new(ErrorFields::error(
-            "0A000",
-            format!("debug adapter does not yet execute: {s}"),
-        )))
-    }
-
-    fn copy_in_chunk(&mut self, _ctx: &OpCtx, _data: &[u8]) -> SessionResult<()> {
-        Ok(())
-    }
-
-    fn copy_in_finish(&mut self, _ctx: &OpCtx) -> SessionResult<String> {
-        Ok(format!("COPY {}", self.rows.len()))
-    }
-
-    fn copy_in_abort(&mut self, _ctx: &OpCtx) {}
-
-    fn begin_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
-        Ok(())
-    }
-
-    fn commit_txn(&mut self, _ctx: &OpCtx) -> SessionResult<()> {
-        Ok(())
-    }
-
-    fn rollback_txn(&mut self, _ctx: &OpCtx) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cascade_session::SessionIntent;
 
     #[test]
-    fn placer_adapter_respects_empty_catalog_boot_gate() {
-        let cat = Arc::new(Catalog::empty());
-        let placer = RuntimePlacerAdapter::new(cat, CoreId(0));
-        let db = placer.resolve_database("app").unwrap();
-        assert_eq!(placer.place(db, SessionIntent::ReadWrite), Placement::NotReady);
+    fn trust_adapter_admits_any_user_scram_adapter_only_configured() {
+        let verifier = crate::scram::ScramVerifier::for_password("pw", [7u8; 16], 4096);
+        let mut users = std::collections::HashMap::new();
+        users.insert(
+            "alice".to_string(),
+            crate::scram::AuthedUser {
+                name: "alice".into(),
+                verifier,
+            },
+        );
+        let scram = RuntimeCredAdapter::from_auth_policy(&AuthPolicy::ScramSha256(users), "18.1");
+        assert!(scram.lookup_role(DatabaseId(1), "alice").is_some());
+        assert!(scram.lookup_role(DatabaseId(1), "mallory").is_none());
+
+        let trust = RuntimeCredAdapter::from_auth_policy(&AuthPolicy::Trust, "18.1");
+        assert!(trust.lookup_role(DatabaseId(1), "anybody").is_some());
+        let _ = SessionIntent::ReadWrite;
     }
 
     #[test]
-    fn rt_adapter_reflects_drain_and_reap_flags() {
+    fn rt_adapter_reflects_drain_and_cancel_flags() {
         let draining = Arc::new(AtomicBool::new(false));
-        let reaped = Arc::new(AtomicBool::new(false));
-        let rt = RuntimeRtAdapter::new(CoreId(1), draining.clone(), reaped.clone());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let rt = RuntimeRtAdapter::new(CoreId(1), draining.clone(), cancelled.clone());
         assert_eq!(rt.core(), CoreId(1));
         assert!(!rt.is_draining());
         assert!(!rt.is_reaped());
 
         draining.store(true, Ordering::Release);
-        reaped.store(true, Ordering::Release);
+        cancelled.store(true, Ordering::Release);
         assert!(rt.is_draining());
         assert!(rt.is_reaped());
     }

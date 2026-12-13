@@ -15,7 +15,7 @@
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    os::unix::io::IntoRawFd,
+    os::unix::io::{FromRawFd, IntoRawFd},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -27,13 +27,18 @@ use std::{
 
 use cascade_runtime::{
     config::{AuthConfig, NumaPool, NumaWorkers},
-    handoff::Handoff,
+    debug_engine::DebugEngine,
     pin,
-    session::{SessionEnv, Table},
+    scram::AuthPolicy,
+    session::Table,
     tenant::TenantCounters,
-    AcceptLoop, Runtime, RuntimeConfig, SyntheticTopology,
+    wire_adapter::{RuntimeCredAdapter, RuntimeRtAdapter},
+    AcceptLoop, Runtime, RuntimeConfig, SyntheticTopology, WorkerCounters,
 };
-use cascade_types::DatabaseId;
+use cascade_pgwire::{read_startup, PgStream, ProtocolVersion, StartupConfig, StartupOutcome};
+use cascade_session::{
+    CancelRegistry, DatabaseId, HandoffPayload, NodeId, Session as WireSession, SessionConfig,
+};
 
 static DIR_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -198,7 +203,7 @@ fn drain_order_is_the_102_sequence() {
             );
             let store = cascade_logstore::LogStore::open(device).await.expect("store opens");
             let dev = DatabaseId(0);
-            let scope = cascade_types::ScopeId(u64::from(dev.0));
+            let scope = cascade_types::ScopeId(dev.0);
             
             let durable =
                 cascade_storage_api::LogSink::durable_lsn(&*store, scope).expect("durable");
@@ -368,7 +373,7 @@ fn ddl_in_flight_at_shutdown_drains_cleanly() {
             );
             let store = cascade_logstore::LogStore::open(device).await.expect("store opens");
             let dev = DatabaseId(0);
-            let scope = cascade_types::ScopeId(u64::from(dev.0));
+            let scope = cascade_types::ScopeId(dev.0);
             
             let durable =
                 cascade_storage_api::LogSink::durable_lsn(&*store, scope).expect("durable");
@@ -417,26 +422,26 @@ fn shutdown_without_a_listener_is_quiet() {
 /// draining refuses its NEXT statement with fatal PG 57P01 and closes —
 /// the current statement always finishes, and the refusal costs no
 /// in-flight increment (the gauge never ticks). Driven at the session
-/// layer so the drain-window race is not what's under test.
+/// layer so the drain-window race is not what's under test. Step 2b: the
+/// session is `cascade_session::Session` on a worker ring — the client
+/// completes the trust-mode startup first (the worker authenticates), and
+/// the FIRST statement is the refused one.
 #[test]
 fn draining_session_refuses_the_next_statement_with_57p01() {
     // A local socket pair: the "server" end becomes the Handoff fd, the
     // client end speaks the simple protocol. The session's executor runs
-    // on a HELPER thread — `session::run` only completes once the client
+    // on a HELPER thread — the session only completes once the client
     // drives it to the refusal, so the test thread must stay free to do
-    // the driving (running the executor inline deadlocked the first draft
-    // of this test: the reads sat after `ex.run`, which never returned).
+    // the driving.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let client_sock = TcpStream::connect(addr).expect("client connects");
     let (server_sock, _peer) = listener.accept().expect("server accepts");
     let fd = server_sock.into_raw_fd();
 
-    let env = SessionEnv {
-        draining: Arc::new(AtomicBool::new(true)),
-        inflight: Arc::new(AtomicU64::new(0)),
-    };
-    let gauge = Arc::clone(&env.inflight);
+    let draining = Arc::new(AtomicBool::new(true));
+    let inflight = Arc::new(AtomicU64::new(0));
+    let gauge = Arc::clone(&inflight);
     let session_thread = std::thread::Builder::new()
         .name("shutdown-session-io".into())
         .spawn(move || {
@@ -445,34 +450,92 @@ fn draining_session_refuses_the_next_statement_with_57p01() {
                 .make()
                 .expect("executor builds");
             ex.run(async move {
-                cascade_runtime::session::run(
-                    Handoff {
-                        fd,
-                        peer: addr,
-                        user: "alice".into(),
-                        database: Some("dev".into()),
-                    },
-                    Rc::new(Table::default()),
-                    Arc::new(cascade_runtime::WorkerCounters::new()),
+                let creds = RuntimeCredAdapter::from_auth_policy(&AuthPolicy::Trust, "18.1");
+                let cancel_reg = CancelRegistry::new(NodeId(0));
+                let io = unsafe { glommio::net::TcpStream::from_raw_fd(fd) };
+                // The production shape: the STARTUP is parsed before the
+                // hand-off (housekeeper side); the worker receives the
+                // parsed startup plus any pipelined leftover bytes.
+                let (stream, startup, leftover) = match read_startup(
+                    PgStream::plain(io),
+                    &StartupConfig::default(),
+                )
+                .await
+                .expect("startup parses")
+                {
+                    StartupOutcome::Startup {
+                        stream,
+                        msg,
+                        leftover,
+                    } => (stream, msg, leftover),
+                    _ => unreachable!("not a cancel"),
+                };
+                let payload = HandoffPayload {
+                    io: stream,
+                    peer: addr,
+                    tls: None,
+                    channel_binding: None,
+                    startup,
+                    leftover,
+                    db_id: DatabaseId(1),
+                    read_only: false,
+                };
+                let mut rng = cascade_runtime::wire_adapter::OsWireRng;
+                let (cancel_key, _cancelled, _cguard) =
+                    cancel_reg.register(cascade_session::CoreId(0), ProtocolVersion::V3_0, &mut rng);
+                let mut sess = WireSession::authenticate_and_start(
+                    payload,
+                    SessionConfig::default(),
+                    Arc::clone(&inflight),
+                    &creds,
+                    cancel_key,
+                    &mut rng,
+                    1,
+                )
+                .await
+                .expect("auth runs")
+                .expect("trust mode admits");
+                let mut engine = DebugEngine::new(
+                    Rc::new(Table::new()),
+                    Arc::new(WorkerCounters::new()),
                     Arc::new(TenantCounters::new()),
                     None,
                     None,
-                    None, // no Tier C wiring: the drain drives this session, not DDL
-                    64,
-                    env,
-                    None, // no reaper: the drain drives this session, not idle
-                )
-                .await;
+                    None,
+                );
+                let rt = RuntimeRtAdapter::new(
+                    cascade_session::CoreId(0),
+                    draining,
+                    Arc::new(AtomicBool::new(false)),
+                );
+                let _ = sess.run(&mut engine, &rt, None).await;
             });
         })
         .expect("session thread spawns");
 
     let mut sock = client_sock;
     sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    // No startup packet: in production the housekeeper's `handshake()`
-    // consumes startup before the handoff, so `session::run` enters its
-    // statement loop immediately — a startup message here would be a
-    // protocol violation. The very first message is the refused 'Q'.
+    // Complete the trust-mode startup: protocol 3.0, user only (the
+    // database defaults to the user on the wire, but the session here was
+    // handed a pre-parsed startup — the packet content is inert).
+    let mut startup = Vec::new();
+    // Parameter pairs, each a cstring, then the empty-string list
+    // terminator (the protocol's shape — the decoder requires it).
+    let params = b"user\0alice\0database\0dev\0\0";
+    startup.extend_from_slice(&((params.len() + 8) as u32).to_be_bytes());
+    startup.extend_from_slice(&196_608_u32.to_be_bytes()); // protocol 3.0
+    startup.extend_from_slice(params);
+    sock.write_all(&startup).expect("startup sent");
+    let mut q = Vec::new();
+    q.push(b'Q');
+    let query = "SELECT 1\0";
+    q.extend_from_slice(&((query.len() + 4) as i32).to_be_bytes());
+    q.extend_from_slice(query.as_bytes());
+    sock.write_all(&q).expect("query sent");
+
+    // Read backend messages until ReadyForQuery (the trust startup's
+    // AuthenticationOk + ParameterStatuses + BackendKeyData), then expect
+    // the refusal: ErrorResponse 'E' carrying 57P01 + "shutting down".
     let read_msg = |sock: &mut TcpStream| -> (u8, Vec<u8>) {
         let mut header = [0u8; 5];
         Read::read_exact(sock, &mut header).expect("message header");
@@ -482,15 +545,13 @@ fn draining_session_refuses_the_next_statement_with_57p01() {
         Read::read_exact(sock, &mut body).expect("message body");
         (header[0], body)
     };
-    let mut q = Vec::new();
-    q.push(b'Q');
-    let query = "SELECT 1\0";
-    q.extend_from_slice(&((query.len() + 4) as i32).to_be_bytes());
-    q.extend_from_slice(query.as_bytes());
-    sock.write_all(&q).expect("query sent");
-
-    // ErrorResponse: 'E' + int32 len + fields. The SQLSTATE field ('C')
-    // must carry 57P01 with the shutting-down message.
+    loop {
+        let (tag, _body) = read_msg(&mut sock);
+        if tag == b'Z' {
+            break;
+        }
+        assert_ne!(tag, b'E', "the startup itself must not fail: got E");
+    }
     let (tag, body) = read_msg(&mut sock);
     assert_eq!(tag, b'E', "a fatal ErrorResponse, got {tag}");
     let text = String::from_utf8_lossy(&body);

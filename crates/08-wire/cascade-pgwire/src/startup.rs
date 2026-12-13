@@ -43,6 +43,31 @@ pub struct ParsedStartup {
     pub unrecognized_pq_opts: Vec<String>,
 }
 
+impl ParsedStartup {
+    /// Constructor for adapters and tests handing a pre-parsed startup
+    /// across a hand-off boundary (the canonical path is `read_startup`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        version: ProtocolVersion,
+        requested_minor: u16,
+        user: impl Into<String>,
+        database: impl Into<String>,
+        params: Vec<(String, String)>,
+        unrecognized_pq_opts: Vec<String>,
+    ) -> Self {
+        Self {
+            version,
+            requested_minor,
+            user: user.into(),
+            database: database.into(),
+            params,
+            unrecognized_pq_opts,
+        }
+    }
+}
+
+
+
 /// Result of the startup packet state machine.
 #[non_exhaustive]
 #[derive(Debug)]

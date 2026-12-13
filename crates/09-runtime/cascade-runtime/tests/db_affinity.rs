@@ -237,10 +237,15 @@ fn created_single_database_routes_within_its_bound_numa_and_refuses_at_cap() {
     // The bound NUMA's only worker is at cap 1: refuse, naming the NUMA —
     // the FR-12 wording, driven by a CREATED row this time (T2.4 proved it
     // from boot config).
-    let mut n2 = client(&fx, "nova", "carol");
-    let err = n2
-        .simple_query("SELECT 1")
-        .expect_err("drained bound NUMA refuses");
+    // Step 2b: the cap refusal surfaces AT CONNECT (placement runs before
+    // authentication — hand-off-before-auth).
+    let err = match postgres::Client::connect(
+        &format!("postgres://carol:pw@{}/nova", fx.addr),
+        postgres::NoTls,
+    ) {
+        Ok(_) => panic!("drained bound NUMA must refuse at connect"),
+        Err(e) => e,
+    };
     assert_eq!(sqlstate(&err), "53300", "FR-12 refusal code");
     assert!(
         err_message(&err).contains("NUMA 1"),

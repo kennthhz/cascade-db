@@ -83,6 +83,30 @@ use glommio::channels::shared_channel::{ConnectedReceiver, ConnectedSender};
 /// get it before their connection closes.
 pub const ADMIN_SHUTDOWN: &str = "57P01";
 
+/// Writes one fatal `ErrorResponse` straight to a raw client stream and
+/// leaves the close to the caller — the step-2b replacement for the
+/// retired `pg::send_fatal` (the §10.2 step 1 refusal and any pre-session
+/// fatal refusal use it).
+pub(crate) fn send_fatal_to_stream(
+    stream: &mut std::net::TcpStream,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut payload = Vec::new();
+    for (tag, value) in [("S", "FATAL"), ("V", "FATAL"), ("C", code), ("M", message)] {
+        payload.push(tag.as_bytes()[0]);
+        payload.extend_from_slice(value.as_bytes());
+        payload.push(0);
+    }
+    payload.push(0);
+    let mut frame = vec![b'E'];
+    frame.extend_from_slice(&((payload.len() as u32 + 4).to_be_bytes()));
+    frame.extend_from_slice(&payload);
+    stream.write_all(&frame)?;
+    stream.flush()
+}
+
 /// The drain-plane signal from the serving housekeeper to one designated
 /// reactor (T4.4). Its own channel family — SPSC means no sender is ever
 /// shared, and isolation means one family's backlog can never delay

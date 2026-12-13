@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use cascade_pgwire::{
-    CopyFormat, ErrorFields, FieldDesc, FormatCode, ScramVerifier,
+    CopyFormat, ErrorFields, FieldDesc, FormatCode, ScramVerifier, TxnStatus,
 };
 
 /// Opaque database identifier (maps to `cascade_types::DatabaseId`).
@@ -35,6 +35,8 @@ pub struct OpCtx {
 pub enum RoleSecret {
     Scram(ScramVerifier),
     Md5(String),
+    /// Dev/trust mode: no credential exchange — straight to `AuthenticationOk`.
+    Trust,
 }
 
 #[derive(Clone)]
@@ -57,12 +59,14 @@ pub enum SessionIntent {
 }
 
 /// Placement decision returned by `ConnectionPlacer` (L7 `cascade-dataplane`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placement {
     Local(CoreId),
     Proxy(NodeId),
     NotReady,
-    NumaFull,
+    /// The placement's candidate set has no available worker. The detail
+    /// names the rule (e.g. the bound NUMA) in the client's `53300` FATAL.
+    NumaFull(String),
 }
 
 pub trait ConnectionPlacer {
@@ -102,6 +106,17 @@ pub enum ExecOutcome {
         tag: String,
     },
     Command(String),
+    /// A transaction-control statement (`BEGIN`/`COMMIT`/`ROLLBACK`) — the
+    /// ENGINE owns transaction semantics (25P01/25001/25P02, commit-as-
+    /// rollback) and reports the resulting status so the session layer can
+    /// mirror it for `ReadyForQuery`, portal lifetimes, and the GUC stack.
+    Txn {
+        /// `true` when the transaction ended by committing, `false` when it
+        /// ended by an explicit or effective rollback.
+        committed: bool,
+        status: TxnStatus,
+        tag: String,
+    },
     CopyIn {
         format: CopyFormat,
         column_formats: Vec<FormatCode>,
@@ -118,15 +133,24 @@ pub enum ExecOutcome {
 pub type SessionResult<T> = Result<T, Box<ErrorFields>>;
 
 /// Query pipeline contract (L8 `cascade-query-api`).
+///
+/// The mutating methods are `async`: execution may await (WAL durability,
+/// cross-core DDL bounces) on the session's home core. The trait is used
+/// generically (`Q: QueryService`), so async-fn-in-trait needs no boxing.
+/// The returned futures are deliberately `!Send` — a session, its engine,
+/// and its ring-local state never cross a core (thread-affinity Rule 10) —
+/// which is exactly what this lint warns cannot be guaranteed; suppressed.
+#[allow(async_fn_in_trait)]
 pub trait QueryService {
     fn schema_version(&self, db_id: DatabaseId) -> u64;
+    /// Pure resolution: what the statement means. No I/O, no engine state.
     fn parse(
         &mut self,
         ctx: &OpCtx,
         sql: &str,
         client_param_types: &[u32],
     ) -> SessionResult<ParsedPlan>;
-    fn execute(
+    async fn execute(
         &mut self,
         ctx: &OpCtx,
         sql: &str,
@@ -135,12 +159,18 @@ pub trait QueryService {
         max_rows: u32,
         cursor_offset: usize,
     ) -> SessionResult<ExecOutcome>;
-    fn copy_in_chunk(&mut self, ctx: &OpCtx, data: &[u8]) -> SessionResult<()>;
-    fn copy_in_finish(&mut self, ctx: &OpCtx) -> SessionResult<String>;
+    async fn copy_in_chunk(&mut self, ctx: &OpCtx, data: &[u8]) -> SessionResult<()>;
+    async fn copy_in_finish(&mut self, ctx: &OpCtx) -> SessionResult<String>;
     fn copy_in_abort(&mut self, ctx: &OpCtx);
-    fn begin_txn(&mut self, ctx: &OpCtx) -> SessionResult<()>;
-    fn commit_txn(&mut self, ctx: &OpCtx) -> SessionResult<()>;
-    fn rollback_txn(&mut self, ctx: &OpCtx);
+    async fn begin_txn(&mut self, ctx: &OpCtx) -> SessionResult<()>;
+    async fn commit_txn(&mut self, ctx: &OpCtx) -> SessionResult<()>;
+    async fn rollback_txn(&mut self, ctx: &OpCtx);
+    /// The session layer refused a statement by its own rules (25001
+    /// transaction-block guard, 25006 read-only) while a transaction was
+    /// open: the ENGINE's transaction must enter the aborted state (25P02
+    /// for every later statement until COMMIT-as-rollback/ROLLBACK), and
+    /// its pending work is discarded. Idempotent.
+    fn txn_aborted(&mut self, ctx: &OpCtx);
 }
 
 /// Usage metrics sink (L0 `cascade-telemetry`).

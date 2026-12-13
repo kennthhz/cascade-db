@@ -74,8 +74,6 @@
 use std::{
     cell::RefCell,
     future::Future,
-    net::TcpStream,
-    os::unix::io::FromRawFd,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -88,8 +86,6 @@ use glommio::channels::shared_channel::SharedReceiver;
 
 use crate::{
     config::NumaAffinity,
-    handoff::Handoff,
-    pg::send_fatal,
     submit::{self, oneshot, SubmitError, SubmitHandle, SubmitInit, SubmitJob, SubmitStats},
 };
 
@@ -790,25 +786,38 @@ async fn fan_out(
 /// exactly once (the same adoption `session::run` makes on the `Ok`
 /// path) and closed with the error response; `Ok` hands the untouched
 /// [`Handoff`] back to the worker loop.
-pub(crate) fn gate_handoff(handoff: Handoff, catalog: &Catalog) -> Result<Handoff, ()> {
+pub(crate) async fn gate_handoff_io(
+    io: glommio::net::TcpStream,
+    catalog: &Catalog,
+) -> Result<glommio::net::TcpStream, ()> {
     if catalog.load().as_ref().is_some() {
-        return Ok(handoff);
+        return Ok(io);
     }
-    // SAFETY: the fd arrives through the handoff channel and this call
-    // is its single owner — on the Ok path `session::run` adopts it the
-    // same way; here the stream's drop closes it after the error write.
-    let mut stream = unsafe { TcpStream::from_raw_fd(handoff.fd) };
-    let _ = send_fatal(
-        &mut stream,
-        CANNOT_CONNECT_NOW,
-        "the database system is starting up",
+    // SAFETY: the fd arrived through the handoff channel and this call is
+    // its single owner; the refusal writes one fatal `ErrorResponse`
+    // (57P03) through the cascade-pgwire encoder and the stream's drop
+    // closes the connection.
+    let mut conn = cascade_pgwire::PgConnection::new(
+        cascade_pgwire::PgStream::plain(io),
+        Vec::new(),
+        cascade_pgwire::FrameLimits::default(),
     );
+    let _ = conn
+        .send_fatal_and_close(&cascade_pgwire::ErrorFields::fatal(
+            CANNOT_CONNECT_NOW,
+            "the database system is starting up",
+        ))
+        .await;
     Err(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Read, os::unix::io::IntoRawFd, sync::Mutex};
+    use std::{
+        io::Read,
+        os::unix::io::{FromRawFd, IntoRawFd},
+        sync::Mutex,
+    };
 
     use super::*;
     use glommio::LocalExecutorBuilder;
@@ -1650,8 +1659,8 @@ mod tests {
 
     /// FR-6's gate, both sides, over a real TCP pair: an unpublished
     /// catalog refuses the handoff with a wire `57P03` (cannot_connect_
-    /// now) and closes; a published catalog passes the handoff through
-    /// untouched.
+    /// now) and closes; a published catalog passes the stream through
+    /// untouched. Step 2b: the gate takes the ADOPTED glommio stream.
     #[test]
     fn unpublished_catalog_refuses_handoff_with_57p03_and_published_passes() {
         // The refusing side.
@@ -1660,16 +1669,18 @@ mod tests {
         let client = std::net::TcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         let empty = Catalog::empty();
-        let handoff = Handoff {
-            fd: server.into_raw_fd(),
-            peer: addr,
-            user: "probe".to_string(),
-            database: Some("dev".to_string()),
-        };
-        assert!(
-            gate_handoff(handoff, &empty).is_err(),
-            "an unpublished catalog refuses traffic"
-        );
+        LocalExecutorBuilder::new(glommio::Placement::Unbound)
+            .name("gate-refuse")
+            .spawn(move || async move {
+                let io = unsafe { glommio::net::TcpStream::from_raw_fd(server.into_raw_fd()) };
+                assert!(
+                    gate_handoff_io(io, &empty).await.is_err(),
+                    "an unpublished catalog refuses traffic"
+                );
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
         let mut buf = [0u8; 256];
         let n = (&client).read(&mut buf).expect("the refusal reaches the wire");
         let text = String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -1679,22 +1690,26 @@ mod tests {
         );
         drop(client);
 
-        // The passing side: published catalog, handoff through intact.
+        // The passing side: published catalog, stream through intact.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let client = std::net::TcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         let published = Catalog::new(ClusterSnapshot::build(NumaAffinity::Single, &[0, 0]));
-        let handoff = Handoff {
-            fd: server.into_raw_fd(),
-            peer: addr,
-            user: "probe".to_string(),
-            database: Some("dev".to_string()),
-        };
-        let passed = gate_handoff(handoff, &published).expect("a published catalog serves");
-        // The Handoff owns the fd now (it has no Drop; the test stands
-        // in for session::run and closes it).
-        drop(unsafe { TcpStream::from_raw_fd(passed.fd) });
+        LocalExecutorBuilder::new(glommio::Placement::Unbound)
+            .name("gate-pass")
+            .spawn(move || async move {
+                let io = unsafe { glommio::net::TcpStream::from_raw_fd(server.into_raw_fd()) };
+                let passed = gate_handoff_io(io, &published)
+                    .await
+                    .expect("a published catalog serves");
+                // The stream owns the fd now; the test stands in for the
+                // session and closes it.
+                drop(passed);
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
         drop(client);
     }
 

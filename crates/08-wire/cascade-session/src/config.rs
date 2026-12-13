@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -114,11 +114,11 @@ impl Drop for ConnGaugeGuard {
 
 /// RAII guard for in-flight statement count (used by graceful drain).
 pub struct InFlightGuard {
-    counter: Arc<AtomicU32>,
+    counter: Arc<AtomicU64>,
 }
 
 impl InFlightGuard {
-    pub fn enter(counter: Arc<AtomicU32>) -> Self {
+    pub fn enter(counter: Arc<AtomicU64>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
         Self { counter }
     }
@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn raii_guards_decrement_on_panic_unwind() {
         let conn_ctr = Arc::new(AtomicU32::new(0));
-        let inflight_ctr = Arc::new(AtomicU32::new(0));
+        let inflight_ctr = Arc::new(AtomicU64::new(0));
 
         let res = catch_unwind(AssertUnwindSafe(|| {
             let _cg = ConnGaugeGuard::try_acquire(conn_ctr.clone(), 2).unwrap();

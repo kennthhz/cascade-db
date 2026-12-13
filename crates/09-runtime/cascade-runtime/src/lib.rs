@@ -7,6 +7,7 @@
 pub mod accept;
 pub mod arena;
 pub mod boot;
+pub mod debug_engine;
 pub mod config;
 pub mod coop;
 pub mod cpuload;
@@ -15,7 +16,6 @@ pub mod deployment;
 pub mod handoff;
 mod mapping;
 pub mod orchestrator;
-pub mod pg;
 pub mod pin;
 pub mod recovery;
 pub mod pools;

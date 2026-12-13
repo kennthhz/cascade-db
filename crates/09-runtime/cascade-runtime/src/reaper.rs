@@ -272,6 +272,35 @@ impl ReapRegistry {
     }
 }
 
+/// Step 2b of the wire migration: the registry exposes its Tier A
+/// bookkeeping to `cascade-session` through the dependency-inverted
+/// [`cascade_session::ReapWatch`] trait — the session's read wrapper and
+/// statement window (the session crate's `reap_read`/`rescoped`
+/// equivalents of this module's old `reap_message`/`rescoped`) observe
+/// condemnation and store their wakers through it, without this crate
+/// ever being named there.
+impl cascade_session::ReapWatch for ReapRegistry {
+    fn is_dropped(&self, id: u64) -> bool {
+        ReapRegistry::is_dropped(self, id)
+    }
+
+    fn set_waiting(&self, id: u64, waiting: bool) {
+        ReapRegistry::set_waiting(self, id, waiting)
+    }
+
+    fn store_waker(&self, id: u64, waker: &std::task::Waker) {
+        ReapRegistry::store_waker(self, id, waker)
+    }
+
+    fn set_in_flight(&self, id: u64, in_flight: bool) {
+        ReapRegistry::set_in_flight(self, id, in_flight)
+    }
+
+    fn touch(&self, id: u64) {
+        ReapRegistry::touch(self, id)
+    }
+}
+
 /// One reap tick (FR-34's "signals the owning reactor"): an empty marker
 /// — the state lives in each reactor's registry, so the signal carries
 /// nothing. Rides the dedicated reap channel (the fourth signal family);

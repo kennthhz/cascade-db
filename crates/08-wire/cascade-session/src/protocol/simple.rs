@@ -1,11 +1,19 @@
 //! Simple Query protocol (`'Q'`) handler (FR-3.1).
+//!
+//! ALL statements — transaction control included — go through the engine
+//! (`QueryService::parse`/`execute`); the engine owns transaction semantics
+//! (`25P01`/`25P02`, commit-as-rollback) and reports [`ExecOutcome::Txn`]
+//! results, which the session mirrors for `ReadyForQuery`, portal
+//! lifetimes, and the GUC stack. The session's own gates (`25001`
+//! transaction-block guard, `25006` read-only) drive the engine's aborted
+//! state through [`QueryService::txn_aborted`] so both views agree.
 
 use cascade_pgwire::{BackendMsg, ErrorFields, PgConnection, TxnStatus, WireError};
 use futures_lite::{AsyncRead, AsyncWrite};
 
 use crate::{
-    contracts::{QueryService, SessionRt},
-    protocol::{emit_exec_outcome, emit_guc_diffs, try_handle_session_reset},
+    contracts::{ExecOutcome, QueryService, SessionRt},
+    protocol::{abort_txn_locally, apply_txn_outcome, emit_exec_outcome, try_handle_session_reset},
     state::SessionState,
 };
 
@@ -21,11 +29,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     Q: QueryService,
 {
-    let stmts: Vec<&str> = sql
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    // Lexical split — naive ';' splitting would shred dollar quotes and
+    // `E''` strings (the dollar-quoted-semicolon test's discriminator).
+    let stmts = crate::split::split_statements(sql);
+    let stmts: Vec<&str> = stmts.iter().map(String::as_str).collect();
 
     if stmts.is_empty() {
         conn.queue(&BackendMsg::EmptyQueryResponse)?;
@@ -34,67 +41,12 @@ where
         return Ok(());
     }
 
-    let multi_stmt = stmts.len() > 1;
-    let started_implicit = multi_stmt && state.txn_status == TxnStatus::Idle;
-
+    // NO implicit transaction wraps a multi-statement batch — the debug
+    // engine's contract (and the pgmodel twin's): each statement executes
+    // in the CURRENT transaction state; an error stops the batch, and an
+    // explicit BEGIN earlier in the batch leaves FailedTxn for the client
+    // to roll back, exactly like the old wire loop.
     for stmt in stmts {
-        let upper = stmt.to_ascii_uppercase();
-
-        // Failed transaction block: only ROLLBACK is allowed (`25P02`).
-        if state.txn_status == TxnStatus::FailedTxn && !upper.starts_with("ROLLBACK") {
-            let err = ErrorFields::error(
-                "25P02",
-                "current transaction is aborted, commands ignored until end of transaction block",
-            );
-            conn.queue(&BackendMsg::ErrorResponse(err))?;
-            break;
-        }
-
-        if upper == "BEGIN" || upper == "START TRANSACTION" {
-            if state.txn_status == TxnStatus::Idle {
-                if let Err(err) = query.begin_txn(&state.ctx) {
-                    conn.queue(&BackendMsg::ErrorResponse(*err))?;
-                    break;
-                }
-                state.txn_status = TxnStatus::InTxn;
-            }
-            conn.queue(&BackendMsg::CommandComplete("BEGIN".into()))?;
-            continue;
-        }
-        if upper == "COMMIT" || upper == "END" {
-            if state.txn_status == TxnStatus::InTxn {
-                if let Err(err) = query.commit_txn(&state.ctx) {
-                    state.txn_status = TxnStatus::FailedTxn;
-                    conn.queue(&BackendMsg::ErrorResponse(*err))?;
-                    break;
-                }
-                let diffs = state.gucs.on_commit();
-                emit_guc_diffs(conn, diffs)?;
-                state.prepared.close_transaction_portals();
-                state.txn_status = TxnStatus::Idle;
-                conn.queue(&BackendMsg::CommandComplete("COMMIT".into()))?;
-            } else if state.txn_status == TxnStatus::FailedTxn {
-                query.rollback_txn(&state.ctx);
-                let diffs = state.gucs.on_rollback();
-                emit_guc_diffs(conn, diffs)?;
-                state.prepared.close_transaction_portals();
-                state.txn_status = TxnStatus::Idle;
-                conn.queue(&BackendMsg::CommandComplete("ROLLBACK".into()))?;
-            } else {
-                conn.queue(&BackendMsg::CommandComplete("COMMIT".into()))?;
-            }
-            continue;
-        }
-        if upper.starts_with("ROLLBACK") {
-            query.rollback_txn(&state.ctx);
-            let diffs = state.gucs.on_rollback();
-            emit_guc_diffs(conn, diffs)?;
-            state.prepared.close_transaction_portals();
-            state.txn_status = TxnStatus::Idle;
-            conn.queue(&BackendMsg::CommandComplete("ROLLBACK".into()))?;
-            continue;
-        }
-
         if try_handle_session_reset(conn, state, stmt)? {
             continue;
         }
@@ -102,22 +54,15 @@ where
         let plan = match query.parse(&state.ctx, stmt, &[]) {
             Ok(p) => p,
             Err(err) => {
-                if state.txn_status == TxnStatus::InTxn {
-                    state.txn_status = TxnStatus::FailedTxn;
-                }
+                abort_txn_locally(state, query);
                 conn.queue(&BackendMsg::ErrorResponse(*err))?;
                 break;
             }
         };
 
-        if plan.is_non_transactional && (state.txn_status != TxnStatus::Idle || multi_stmt) {
-            let err = ErrorFields::error(
-                "25001",
-                "command cannot run inside a transaction block",
-            );
-            if state.txn_status == TxnStatus::InTxn {
-                state.txn_status = TxnStatus::FailedTxn;
-            }
+        if plan.is_non_transactional && state.txn_status != TxnStatus::Idle {
+            let err = ErrorFields::error("25001", "command cannot run inside a transaction block");
+            abort_txn_locally(state, query);
             conn.queue(&BackendMsg::ErrorResponse(err))?;
             break;
         }
@@ -127,34 +72,32 @@ where
                 "25006",
                 "cannot execute write statement in a read-only transaction",
             );
-            if state.txn_status == TxnStatus::InTxn {
-                state.txn_status = TxnStatus::FailedTxn;
-            }
+            abort_txn_locally(state, query);
             conn.queue(&BackendMsg::ErrorResponse(err))?;
             break;
         }
 
-        match query.execute(&state.ctx, stmt, &[], &[], 0, 0) {
-            Ok(outcome) => {
-                let is_copy_in = matches!(outcome, crate::contracts::ExecOutcome::CopyIn { .. });
-                emit_exec_outcome(conn, rt, outcome, true).await?;
+        match query.execute(&state.ctx, stmt, &[], &[], 0, 0).await {
+            Ok(ExecOutcome::Txn {
+                committed,
+                status,
+                tag,
+            }) => {
+                apply_txn_outcome(conn, state, committed, status, &tag)?;
+            }
+            Ok(other) => {
+                let is_copy_in = matches!(other, ExecOutcome::CopyIn { .. });
+                emit_exec_outcome(conn, rt, other, true).await?;
                 if is_copy_in {
                     crate::protocol::copy::drive_copy_in(conn, state, query).await?;
                 }
             }
             Err(err) => {
-                if state.txn_status == TxnStatus::InTxn {
-                    state.txn_status = TxnStatus::FailedTxn;
-                }
+                abort_txn_locally(state, query);
                 conn.queue(&BackendMsg::ErrorResponse(*err))?;
                 break;
             }
         }
-    }
-
-    if started_implicit && state.txn_status == TxnStatus::FailedTxn {
-        query.rollback_txn(&state.ctx);
-        state.txn_status = TxnStatus::Idle;
     }
 
     conn.queue(&BackendMsg::ReadyForQuery(state.txn_status))?;

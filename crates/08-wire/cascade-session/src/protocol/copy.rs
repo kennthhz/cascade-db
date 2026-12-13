@@ -5,6 +5,15 @@ use futures_lite::{AsyncRead, AsyncWrite};
 
 use crate::{contracts::QueryService, state::SessionState};
 
+/// A failed `COPY IN` aborts the open transaction on BOTH views (session
+/// status and the engine's aborted state), mirroring PG.
+fn abort_txn<Q: QueryService>(state: &mut SessionState, query: &mut Q) {
+    if state.txn_status == TxnStatus::InTxn {
+        state.txn_status = TxnStatus::FailedTxn;
+        query.txn_aborted(&state.ctx);
+    }
+}
+
 /// Drives an active `COPY ... FROM STDIN` stream after `CopyInResponse` has been sent.
 ///
 /// Returns `Ok(true)` if the copy completed cleanly, or `Ok(false)` if it failed and an
@@ -32,11 +41,9 @@ where
                     // Drain remaining CopyData until CopyDone/CopyFail.
                     continue;
                 }
-                if let Err(err) = query.copy_in_chunk(&state.ctx, &data) {
+                if let Err(err) = query.copy_in_chunk(&state.ctx, &data).await {
                     query.copy_in_abort(&state.ctx);
-                    if state.txn_status == TxnStatus::InTxn {
-                        state.txn_status = TxnStatus::FailedTxn;
-                    }
+                    abort_txn(state, query);
                     conn.queue(&BackendMsg::ErrorResponse(*err))?;
                     failed = true;
                 }
@@ -45,15 +52,13 @@ where
                 if failed {
                     return Ok(false);
                 }
-                match query.copy_in_finish(&state.ctx) {
+                match query.copy_in_finish(&state.ctx).await {
                     Ok(tag) => {
                         conn.queue(&BackendMsg::CommandComplete(tag))?;
                         return Ok(true);
                     }
                     Err(err) => {
-                        if state.txn_status == TxnStatus::InTxn {
-                            state.txn_status = TxnStatus::FailedTxn;
-                        }
+                        abort_txn(state, query);
                         conn.queue(&BackendMsg::ErrorResponse(*err))?;
                         return Ok(false);
                     }
@@ -62,9 +67,7 @@ where
             FrontendMsg::CopyFail(reason) => {
                 if !failed {
                     query.copy_in_abort(&state.ctx);
-                    if state.txn_status == TxnStatus::InTxn {
-                        state.txn_status = TxnStatus::FailedTxn;
-                    }
+                    abort_txn(state, query);
                     conn.queue(&BackendMsg::ErrorResponse(ErrorFields::error(
                         "57014",
                         format!("COPY from stdin failed: {reason}"),

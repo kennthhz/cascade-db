@@ -125,7 +125,7 @@ pub enum WireError {
     #[error("invalid UTF-8 in wire string: {0}")]
     InvalidUtf8(#[from] std::str::Utf8Error),
 
-    #[error("frame length {len} exceeds maximum {max}")]
+    #[error("protocol violation: frame length {len} exceeds maximum {max}")]
     FrameTooLarge { len: usize, max: usize },
 
     #[error("unexpected EOF")]

@@ -155,13 +155,10 @@ impl Acceptor {
                 .await?;
                 Ok(AcceptAction::Rejected)
             }
-            Placement::NumaFull => {
+            Placement::NumaFull(detail) => {
                 let mut conn = PgConnection::new(stream, leftover, self.cfg.frame_limits);
-                conn.send_fatal_and_close(&ErrorFields::fatal(
-                    sqlstate::TOO_MANY_CONNECTIONS,
-                    "no worker capacity available on bound NUMA node",
-                ))
-                .await?;
+                conn.send_fatal_and_close(&ErrorFields::fatal(sqlstate::TOO_MANY_CONNECTIONS, detail))
+                    .await?;
                 Ok(AcceptAction::Rejected)
             }
             Placement::Local(core) => {

@@ -392,17 +392,22 @@ fn empty_query_gets_empty_query_response_and_violation_closes() {
         "ReadyForQuery after empty query"
     );
 
-    // Extended-protocol message ('P' Parse) — outside the slice: ErrorResponse
-    // then the session closes rather than misread the desynced stream.
+    // Step 2b: the EXTENDED protocol is supported now — a raw Parse of two
+    // empty names parses the empty statement (a no-op) and answers
+    // ParseComplete; the old slice closed on any non-'Q' message. Sync
+    // closes the implicit transaction and answers ReadyForQuery, and the
+    // session stays up (no framing violation happened).
     sock.write_all(&[b'P', 0, 0, 0, 8, 0, 0, 0, 0]).unwrap();
     assert_eq!(
         read_msg(&mut sock).0,
-        b'E',
-        "protocol violation answered with ErrorResponse"
+        b'1',
+        "ParseComplete for the empty extended statement"
     );
-    let mut eof = [0u8; 1];
-    let got = sock.read(&mut eof).unwrap_or(0);
-    assert_eq!(got, 0, "session closes after a framing violation");
+    sock.write_all(&[b'S', 0, 0, 0, 4]).unwrap();
+    assert_eq!(read_msg(&mut sock).0, b'Z', "ReadyForQuery after Sync");
+    // The connection is still live: another empty query answers 'I'.
+    sock.write_all(&[b'Q', 0, 0, 0, 4]).unwrap();
+    assert_eq!(read_msg(&mut sock).0, b'I', "session still serving");
 }
 
 /// Low #5 (post-M5 review), on the wire: `;;` is PG-faithful — empty
