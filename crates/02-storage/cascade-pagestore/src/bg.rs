@@ -225,6 +225,12 @@ pub(crate) struct BgShared {
     /// rules out a lost wakeup.
     sched_waker: Mutex<Option<Waker>>,
     mat_waker: Mutex<Option<Waker>>,
+    /// Set by `wake_sched`/`wake_mat` beside the wake itself: a timed park
+    /// checks this flag and ends early, so a wake that arrives while the
+    /// task sits in a timed sleep is never lost (a timed park is still a
+    /// park — the timer and the wake race, and either ends it).
+    sched_wake_pending: AtomicBool,
+    mat_wake_pending: AtomicBool,
     /// The scheduler's ready queue (§4.2): scope ids whose step waker
     /// fired (or that a resume or a completed quantum re-queued), FIFO,
     /// WITH the deduplication bit under the SAME lock: popping the scope
@@ -256,6 +262,40 @@ struct ReadyQueue {
     order: VecDeque<ScopeId>,
 }
 
+/// Sleeps for `dur` on `rt`, but ends early when the waker slot carries a
+/// pending wake. A timed park is still a park (§6.2): the timer and the
+/// wake race, and either ends it. Without the race, a wake that arrives
+/// while the task sits in a timed sleep is lost — the task would wait out
+/// the whole interval (today: an urgent scope up to one advance interval,
+/// another scope's ingest up to `retry_max`; with versions: a 60 s grace).
+async fn timed_park(
+    shared: &BgShared,
+    rt: &Arc<dyn Rt>,
+    dur: Duration,
+    waker_slot: &Mutex<Option<Waker>>,
+    pending: &AtomicBool,
+) {
+    let deadline = rt.now() + dur;
+    let mut sleep = rt.sleep(dur);
+    std::future::poll_fn(|cx| {
+        if shared.shutdown.load(Ordering::Acquire)
+            || rt.now() >= deadline
+            || pending.swap(false, Ordering::AcqRel)
+        {
+            return Poll::Ready(());
+        }
+        {
+            // Register before pending on the timer: the timer's firing
+            // wakes this same waker and re-runs this check.
+            let mut w = lock(waker_slot);
+            *w = Some(cx.waker().clone());
+        }
+        let _ = sleep.as_mut().poll(cx);
+        Poll::Pending
+    })
+    .await;
+}
+
 fn wake_slot(m: &Mutex<Option<Waker>>) {
     let w = lock(m).take();
     if let Some(w) = w {
@@ -269,6 +309,8 @@ impl BgShared {
             shutdown: AtomicBool::new(false),
             sched_waker: Mutex::new(None),
             mat_waker: Mutex::new(None),
+            sched_wake_pending: AtomicBool::new(false),
+            mat_wake_pending: AtomicBool::new(false),
             ready: Mutex::new(ReadyQueue::default()),
             drain_epoch: AtomicU64::new(0),
             drain_waiters: Mutex::new(Vec::new()),
@@ -279,10 +321,12 @@ impl BgShared {
     }
 
     pub(crate) fn wake_sched(&self) {
+        self.sched_wake_pending.store(true, Ordering::Release);
         wake_slot(&self.sched_waker);
     }
 
     pub(crate) fn wake_mat(&self) {
+        self.mat_wake_pending.store(true, Ordering::Release);
         wake_slot(&self.mat_waker);
     }
 
@@ -563,7 +607,9 @@ pub(crate) async fn scheduler_task<D: BlockDevice + 'static, P: RedoPlan + 'stat
         if let Some(at) = next_backoff {
             let now = rt.now();
             if at > now {
-                rt.sleep(at - now).await;
+                // The wake races the backoff timer: a scope queued while
+                // another sits in backoff is served now, not at `at`.
+                timed_park(&shared, &rt, at - now, &shared.sched_waker, &shared.sched_wake_pending).await;
             }
             let now = rt.now();
             let due: Vec<ScopeId> = slots
@@ -884,7 +930,9 @@ pub(crate) async fn materializer_task<D: BlockDevice + 'static, P: RedoPlan + 's
             let wait = store.materialize_park(&cfg, rt.now());
             drop(store);
             match wait {
-                Some(dur) => rt.sleep(dur).await,
+                // The wake races the timer: an urgent scope must not wait
+                // out the interval (Section 6.2).
+                Some(dur) => timed_park(&shared, &rt, dur, &shared.mat_waker, &shared.mat_wake_pending).await,
                 None => {
                     // Park with no timer (C8). The decision to park and
                     // the registration are ONE step under the waker's

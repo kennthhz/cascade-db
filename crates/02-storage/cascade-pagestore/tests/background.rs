@@ -12,6 +12,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -108,7 +109,7 @@ fn pump_until(rt: &Arc<PumpRt>, what: &str, mut ok: impl FnMut() -> bool) {
 /// pull path is not under test here.
 struct FlakySubs {
     inner: Arc<LogStore<MemBlockDevice>>,
-    failures: Arc<Mutex<Vec<StoreError>>>,
+    failures: Arc<Mutex<HashMap<ScopeId, Vec<StoreError>>>>,
 }
 
 impl LogSource for FlakySubs {
@@ -125,6 +126,7 @@ impl LogSource for FlakySubs {
     fn subscribe(&self, ctx: &OpCtx<'_>, scope: ScopeId, from: Lsn) -> Box<dyn LogSubscription> {
         Box::new(FlakySub {
             sub: self.inner.subscribe(ctx, scope, from),
+            scope,
             failures: Arc::clone(&self.failures),
         })
     }
@@ -168,12 +170,18 @@ impl LogSource for FlakySubs {
 
 struct FlakySub {
     sub: Box<dyn LogSubscription>,
-    failures: Arc<Mutex<Vec<StoreError>>>,
+    scope: ScopeId,
+    failures: Arc<Mutex<HashMap<ScopeId, Vec<StoreError>>>>,
 }
 
 impl LogSubscription for FlakySub {
     fn next(&mut self) -> LocalBoxFuture<'_, Result<LogChunk, StoreError>> {
-        let failure = self.failures.lock().unwrap().pop();
+        let failure = self
+            .failures
+            .lock()
+            .unwrap()
+            .get_mut(&self.scope)
+            .and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) });
         match failure {
             Some(e) => Box::pin(async move { Err(e) }),
             None => self.sub.next(),
@@ -190,10 +198,13 @@ impl LogSubscription for FlakySub {
 fn a_transient_error_backs_off_then_resumes() {
     let dev = Arc::new(MemBlockDevice::new());
     let log = open_log(dev.clone());
-    let failures = Arc::new(Mutex::new(vec![
-        StoreError::Failed { scope: SCOPE },
-        StoreError::Failed { scope: SCOPE },
-    ]));
+    let failures = Arc::new(Mutex::new(HashMap::from([(
+        SCOPE,
+        vec![
+            StoreError::Failed { scope: SCOPE },
+            StoreError::Failed { scope: SCOPE },
+        ],
+    )])));
     let source: Arc<dyn LogSource> = Arc::new(FlakySubs {
         inner: log.clone(),
         failures: Arc::clone(&failures),
@@ -231,7 +242,11 @@ fn a_transient_error_backs_off_then_resumes() {
     rt.pump();
     assert!(!pages.stats(SCOPE).expect("stats").subscribed, "the second failure backed off");
     assert!(
-        failures.lock().unwrap().is_empty(),
+        failures
+            .lock()
+            .unwrap()
+            .values()
+            .all(|v| v.is_empty()),
         "both injected failures were consumed"
     );
     rt.advance(Duration::from_millis(15));
@@ -256,7 +271,10 @@ fn a_transient_error_backs_off_then_resumes() {
 fn a_sticky_error_kills_the_scope_ingest() {
     let dev = Arc::new(MemBlockDevice::new());
     let log = open_log(dev.clone());
-    let failures = Arc::new(Mutex::new(vec![StoreError::Truncated { floor: Lsn(0) }]));
+    let failures = Arc::new(Mutex::new(HashMap::from([(
+        SCOPE,
+        vec![StoreError::Truncated { floor: Lsn(0) }],
+    )])));
     let source: Arc<dyn LogSource> = Arc::new(FlakySubs {
         inner: log.clone(),
         failures,
@@ -961,6 +979,90 @@ fn a_floor_mid_record_recovers_on_a_record_boundary() {
     let (_, rec3) = group(end2.0, 3, &rows3);
     reference.apply(&rec3);
     verify_whole(&node, SCOPE, &reference, end3);
+}
+
+/// The timed parks are still parks: a wake that arrives while a task sits
+/// in a timed sleep must end the sleep. Without the race, the materializer
+/// sleeps out its whole advance interval with urgent work pending, and the
+/// scheduler sleeps out a scope's whole backoff while another scope's
+/// records wait.
+#[test]
+fn an_urgent_scope_ends_the_materializers_timed_park() {
+    let (_dev, log, node, rt) = bg_boot(no_backpressure(64));
+    // A page-neutral append makes the materializer do its first advance and
+    // then park with a deadline (the next advance is a full interval away).
+    let hb1 = append_heartbeat(&log, SCOPE, 0);
+    pump_until(&rt, "first advance", || {
+        node.pages.stats(SCOPE).expect("stats").materialized == hb1
+    });
+    // A second page-neutral append: still no chains, so the materializer
+    // parks TIMED (the advance deadline), not on its waker.
+    let hb2 = append_heartbeat(&log, SCOPE, hb1.0);
+    rt.pump();
+    let stats = node.pages.stats(SCOPE).expect("stats");
+    assert_eq!(stats.materialized, hb1, "not due yet: it is parked timed");
+
+    // Now real page records arrive: the first chain wakes the materializer
+    // mid-park. No virtual time passes " the drain must happen now.
+    let (end, _) = append_group(&log, SCOPE, hb2.0, 9, &[row(3000, b'a')]);
+    pump_until(&rt, "the wake ended the timed park", || {
+        node.pages.stats(SCOPE).expect("stats").materialized == end
+    });
+}
+
+/// The scheduler's backoff sleep races its waker too: while scope A sits in
+/// a backoff, new records for scope B are served at once instead of after
+/// A's backoff.
+#[test]
+fn a_wake_ends_the_schedulers_backoff_sleep() {
+    let dev = Arc::new(MemBlockDevice::new());
+    let log = open_log(dev.clone());
+    let failures = Arc::new(Mutex::new(HashMap::from([(
+        ScopeId(31),
+        vec![StoreError::Failed { scope: ScopeId(31) }],
+    )])));
+    let source: Arc<dyn LogSource> = Arc::new(FlakySubs {
+        inner: log.clone(),
+        failures: Arc::clone(&failures),
+    });
+    let pages = open_pages(dev.clone(), source, no_backpressure(64));
+    let a = ScopeId(31);
+    let b = ScopeId(32);
+    for scope in [a, b] {
+        with_ctx(|ctx| {
+            block_on(async {
+                pages.attach(ctx, scope, None, KEY).await.expect("attach");
+                log.create_scope(ctx, scope, Epoch(1), KEY).await.expect("log scope");
+                log.open_writer(ctx, scope, Epoch(1)).await.expect("writer");
+            })
+        });
+    }
+    let rt = PumpRt::new();
+    pages
+        .start(rt.clone(), BgConfig {
+            retry_min: Duration::from_secs(3600),
+            retry_max: Duration::from_secs(3600),
+            ..BgConfig::default()
+        })
+        .expect("starts");
+
+    let (end_a, _) = append_group(&log, a, 0, 1, &[row(200, b'a')]);
+    let (end_b, _) = append_group(&log, b, 0, 1, &[row(200, b'b')]);
+    rt.pump();
+    // A's subscription failed: it is in backoff (one hour, so no virtual
+    // clock advance can rescue this test). B was served.
+    let stats = pages.stats(a).expect("stats");
+    assert_eq!(stats.ingested, Lsn(0), "a's failed chunk was not ingested");
+    assert!(!stats.subscribed, "a is in backoff");
+    assert_eq!(pages.stats(b).expect("stats").ingested, end_b);
+
+    // New records for B while A sits in backoff: the wake must end the
+    // scheduler's backoff sleep and serve B now.
+    let (end_b2, _) = append_group(&log, b, end_b.0, 2, &[row(200, b'c')]);
+    pump_until(&rt, "b served without waiting out a's backoff", || {
+        pages.stats(b).expect("stats").ingested == end_b2
+    });
+    let _ = end_a;
 }
 
 /// FR-7: a crash while the background tasks run recovers on reopen —
