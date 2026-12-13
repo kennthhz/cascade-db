@@ -241,19 +241,60 @@ impl RedoPlan for HeapInsertRedo {
                         "a reserved record family (bulk load, unlogged marker) has no page apply yet",
                     ))
                 }
-                // The heap DML family (types 10-14): routing by name and
-                // the chain landing with the heap-dml ingest slice (design
-                // Tasks 5). Like the reserved families, treating these as
-                // inert would let the manifest advance past a page change
-                // that was never applied.
-                WalRecord::HeapInsertV2 { .. }
-                | WalRecord::HeapStampDeleter { .. }
-                | WalRecord::HeapRelink { .. }
-                | WalRecord::HeapPrune { .. }
-                | WalRecord::HeapSlotFree { .. } => {
-                    return Err(StoreError::Unsupported(
-                        "heap DML (types 10-14) has no page routing yet",
-                    ))
+                // The heap DML family (types 10-14) routes BY NAME (D2):
+                // the record names its (segment, page_no) and replay takes
+                // placement from the record — no cursor. Type 5's
+                // sequential-fill cursor keeps serving type 5 only; the
+                // two rules never consult each other.
+                //
+                // Fill lengths (D2/section 8): record 10 costs the cell's
+                // bytes (it consumes tail space when the slot is new);
+                // 11-14 cost zero. The fill cursor folds these only for a
+                // later type-5 insert, which cannot follow the switch
+                // (D7) — the folding law is unchanged, never exercised
+                // across the boundary.
+                //
+                // The same ingest-validation law as type 5: a malformed
+                // cell stops ingest AT ITS LSN — the materializer would
+                // only find it later.
+                WalRecord::HeapInsertV2 {
+                    segment,
+                    page_no,
+                    cell,
+                    ..
+                } => {
+                    if parse_cell(cell).is_err() {
+                        return Err(StoreError::Corruption {
+                            what: CorruptionSite::LogFrame { scope, at: start },
+                        });
+                    }
+                    return Ok(Some(Route {
+                        page: PageKey {
+                            segment: *segment,
+                            page_no: *page_no,
+                        },
+                        fill_len: cell.len(),
+                    }));
+                }
+                WalRecord::HeapStampDeleter {
+                    segment, page_no, ..
+                }
+                | WalRecord::HeapRelink {
+                    segment, page_no, ..
+                }
+                | WalRecord::HeapPrune {
+                    segment, page_no, ..
+                }
+                | WalRecord::HeapSlotFree {
+                    segment, page_no, ..
+                } => {
+                    return Ok(Some(Route {
+                        page: PageKey {
+                            segment: *segment,
+                            page_no: *page_no,
+                        },
+                        fill_len: 0,
+                    }));
                 }
             };
             // The ATOMIC cursor (see `PageSet::routing_cursor`): open

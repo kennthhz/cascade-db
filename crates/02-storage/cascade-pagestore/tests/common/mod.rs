@@ -219,8 +219,31 @@ impl Reference {
     /// wrong page — shows up as a difference against the store.
     pub fn apply(&mut self, records: &[(WalRecord, u64)]) {
         for (rec, start) in records {
-            let WalRecord::HeapInsert { segment, cell, .. } = rec else {
+            // Records 10-14 name their page (heap-dml D2): the replay
+            // applies each to its named page through `cascade_redo`'s
+            // `apply_record` — the same primitive the store's plan runs.
+            // A defect in either shows up as a byte difference. The
+            // workload builder guarantees insert-before-update, so an
+            // uninitialized page reaching one of these is a builder bug
+            // and panics.
+            if !matches!(rec, WalRecord::HeapInsert { .. }) {
+                let named = named_page(rec);
+                let Some((segment, page_no)) = named else {
+                    continue; // page-neutral: nothing to replay
+                };
+                let page = self
+                    .pages
+                    .entry((segment, page_no))
+                    .or_insert_with(|| Box::new([0u8; PAGE_SIZE]));
+                match cascade_redo::apply_record(page.as_mut(), rec, Lsn(*start)) {
+                    Ok(cascade_redo::ApplyOutcome::Applied { .. })
+                    | Ok(cascade_redo::ApplyOutcome::Skipped) => {}
+                    other => panic!("the replay cannot apply {rec:?}: {other:?}"),
+                }
                 continue;
+            }
+            let WalRecord::HeapInsert { segment, cell, .. } = rec else {
+                unreachable!("matched above");
             };
             let cell = cascade_page::parse_cell(cell).expect("a well-formed cell");
             let end = Lsn(start + encoded_len(rec) as u64);
@@ -327,6 +350,39 @@ pub fn group(at: u64, xid: u64, rows: &[Row]) -> (Vec<u8>, Vec<(WalRecord, u64)>
     (bytes, placed)
 }
 
+/// The page a heap-DML record names (types 10-14; `None` for
+/// page-neutral records).
+pub fn named_page(rec: &WalRecord) -> Option<(SegmentId, u32)> {
+    match rec {
+        WalRecord::HeapInsertV2 { segment, page_no, .. }
+        | WalRecord::HeapStampDeleter { segment, page_no, .. }
+        | WalRecord::HeapRelink { segment, page_no, .. }
+        | WalRecord::HeapPrune { segment, page_no, .. }
+        | WalRecord::HeapSlotFree { segment, page_no, .. } => Some((*segment, *page_no)),
+        _ => None, // type 5 is routed, not named; the rest are page-neutral
+    }
+}
+
+/// One mini-transaction from arbitrary records — the bytes to append and
+/// the records with their start LSNs (the heap-dml family's group
+/// builder; `group` above is the type-5 shape of the same thing).
+pub fn records_group(at: u64, records: &[WalRecord]) -> (Vec<u8>, Vec<(WalRecord, u64)>) {
+    let mut bytes = Vec::new();
+    let mut placed = Vec::with_capacity(records.len());
+    let mut off = at;
+    for (i, rec) in records.iter().enumerate() {
+        let encoded = if i + 1 == records.len() {
+            encode_with_flags(rec, Lsn(off), 1, FLAG_GROUP_END)
+        } else {
+            encode(rec, Lsn(off), 1)
+        };
+        placed.push((rec.clone(), off));
+        off += encoded.len() as u64;
+        bytes.extend(encoded);
+    }
+    (bytes, placed)
+}
+
 /// A deterministic workload with its reference replay.
 pub struct Workload {
     pub at: Lsn,
@@ -403,6 +459,38 @@ impl Workload {
             })
         })?;
         self.reference.apply(&records);
+        self.at = end;
+        self.xid += 1;
+        self.groups += 1;
+        Ok(end)
+    }
+
+    /// Appends one mini-transaction of arbitrary records (the heap-dml
+    /// family's groups), waits for it to be durable, and replays it into
+    /// the reference.
+    pub fn push_records<D: BlockDevice + 'static>(
+        &mut self,
+        node: &Node<D>,
+        scope: ScopeId,
+        records: &[WalRecord],
+    ) -> Result<Lsn, StoreError> {
+        let (bytes, placed) = records_group(self.at.0, records);
+        let start = self.at;
+        let end = with_ctx(|ctx| {
+            block_on(async {
+                let meta = AppendMeta {
+                    max_commit_ts: Some(Hlc(start.0)),
+                    writer_durable: Lsn(0),
+                };
+                node.log
+                    .append(ctx, scope, Epoch(1), start, &bytes, meta)
+                    .await?;
+                node.log
+                    .wait_durable(ctx, scope, Lsn(start.0 + bytes.len() as u64))
+                    .await
+            })
+        })?;
+        self.reference.apply(&placed);
         self.at = end;
         self.xid += 1;
         self.groups += 1;
