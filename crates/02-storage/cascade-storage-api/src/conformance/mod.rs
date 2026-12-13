@@ -759,8 +759,16 @@ pub async fn page_source_suite<H: PageStoreHarness>(h: &mut H) {
     assert_eq!(store.materialized_lsn(SCOPE).expect("materialized"), end2);
     assert_eq!(store.oldest_readable_lsn(SCOPE).expect("oldest"), end2);
 
-    // Promise 5 — never a newer-than-requested answer: without page
-    // versions an older point is TooOld.
+    // Promise 5: an OLDER read is never answered with a newer page. The
+    // store either serves exactly the old moment (history-keeping stores:
+    // the fake, the versions store) or refuses with TooOld (a store that
+    // keeps only the newest image). Both satisfy promise 5.
+    let stale = (store.get_page(&ctx, SCOPE, page5, end1)).await;
+    match stale {
+        Ok(image) => assert_eq!(&image.buf.as_slice()[..3], b"one", "never newer than asked"),
+        Err(StoreError::TooOld { .. }) => {}
+        Err(e) => panic!("an old read fails only with TooOld, got {e:?}"),
+    }
     let stale = (store.get_page(&ctx, SCOPE, page5, end1)).await;
     assert!(matches!(stale, Err(StoreError::TooOld { .. })));
 
@@ -788,6 +796,11 @@ pub async fn page_source_suite<H: PageStoreHarness>(h: &mut H) {
         (store.get_page(&ctx, SCOPE, page5, end2)).await,
         Err(StoreError::UnknownScope(_))
     ));
+    // Promise 5's floor half: registration, refusal, replace, release.
+    page_source_floors_suite(h).await;
+    // Promise 5's history half: the fake keeps every intermediate image.
+    page_source_history_suite(h).await;
+
 }
 
 async fn append_page_group<L: LogSink>(
@@ -818,6 +831,115 @@ async fn append_page_group<L: LogSink>(
     bytes.extend(com);
     (log.append(&ctx, SCOPE, E1, Lsn(start), &bytes, meta(ts))).await.expect("appends");
     (log.wait_durable(&ctx, SCOPE, Lsn(start + bytes.len() as u64))).await.expect("durable")
+}
+
+/// §4.5 promise 5's floor half, against any page store over its log:
+/// registration at the readable point succeeds, below it is refused, a
+/// re-register replaces, release works, an unknown release is a no-op,
+/// a floor above the ingested LSN clamps to it, and an old read with a
+/// floor held is answered from the store's own history (the fake keeps
+/// intermediate images; the real store's versions arrive with its page
+/// versions work). Expected page contents are what `toy_apply` writes.
+pub async fn page_source_floors_suite<H: PageStoreHarness>(h: &mut H) {
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 1);
+    let (log, store) = h.create();
+    (store.attach(&ctx, SCOPE, None, KeyRef { key_id: 1 })).await.expect("attaches");
+    (log.create_scope(&ctx, SCOPE, E1, KeyRef { key_id: 1 })).await.expect("log scope");
+    (log.open_writer(&ctx, SCOPE, E1)).await.expect("opens");
+    let page5 = crate::types::PageKey { segment: SegmentId(1), page_no: 5 };
+    let page_body = |content: &[u8]| {
+        let mut cell = 5u32.to_le_bytes().to_vec();
+        cell.extend_from_slice(content);
+        cell
+    };
+
+    let end1 = append_page_group(&*log, &span, 0, 1, 10, &page_body(b"one")).await;
+    // Catch-up so `materialized` names end1.
+    let _ = (store.get_page(&ctx, SCOPE, page5, end1)).await.expect("catch-up");
+
+    // C01 " at the readable point succeeds; below it is refused, and the
+    // refused floor is not recorded.
+    (store.set_read_floor(&ctx, SCOPE, crate::types::ReaderId(1), end1))
+        .await
+        .expect("floor at the readable point");
+    (store.set_read_floor(&ctx, SCOPE, crate::types::ReaderId(2), Lsn(end1.0 - 1)))
+        .await
+        .expect_err("a floor below the readable point is refused");
+    let holders = store.read_floor_holders(SCOPE).expect("holders");
+    assert_eq!(holders.len(), 1, "the refused floor was not recorded");
+
+    // C02 " re-register replaces.
+    (store.set_read_floor(&ctx, SCOPE, crate::types::ReaderId(1), end1)).await.expect("re-register");
+    let holders = store.read_floor_holders(SCOPE).expect("holders");
+    assert_eq!(holders.len(), 1, "re-register replaces, not appends");
+
+    // C04 " two readers, lags saturate.
+    (store.set_read_floor(&ctx, SCOPE, crate::types::ReaderId(2), end1)).await.expect("second reader");
+    let holders = store.read_floor_holders(SCOPE).expect("holders");
+    assert_eq!(holders.len(), 2, "both readers registered");
+
+    // C08 " a floor above the ingested LSN clamps to it: registered, and
+    // it does not lock a second reader out of the readable point.
+    let end2 = append_page_group(&*log, &span, end1.0, 2, 20, &page_body(b"two")).await;
+    let ingested2 = end2;
+    (store.set_read_floor(&ctx, SCOPE, crate::types::ReaderId(3), Lsn(ingested2.0 + 500)))
+        .await
+        .expect("a floor above ingested clamps");
+    (store.set_read_floor(&ctx, SCOPE, crate::types::ReaderId(4), end2))
+        .await
+        .expect("the readable point still accepts");
+
+    // C05 (history half) lives in `page_source_history_suite`, which the
+    // fake implements from Task 1 and the real store joins when its page
+    // versions land.
+
+    // C03 " release: known reader forgotten; unknown reader a no-op;
+    // unknown scope an error.
+    (store.release_read_floor(&ctx, SCOPE, crate::types::ReaderId(1)))
+        .await
+        .expect("release");
+    let holders = store.read_floor_holders(SCOPE).expect("holders");
+    assert_eq!(holders.len(), 3, "reader 1's floor is gone");
+    (store.release_read_floor(&ctx, SCOPE, crate::types::ReaderId(99)))
+        .await
+        .expect("unknown reader is a no-op");
+    match store.release_read_floor(&ctx, ScopeId(999), crate::types::ReaderId(1)).await {
+        Err(StoreError::UnknownScope(_)) => {}
+        other => panic!("unknown scope: {other:?}"),
+    }
+}
+
+/// "4.5 promise 5's history half: with a floor held and a newer record
+/// above it, a read AT the floor is answered from the store's own history,
+/// never newer than asked. The fake keeps every intermediate image; the
+/// real store joins when its page versions land.
+pub async fn page_source_history_suite<H: PageStoreHarness>(h: &mut H) {
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 1);
+    let (log, store) = h.create();
+    (store.attach(&ctx, SCOPE, None, KeyRef { key_id: 1 })).await.expect("attaches");
+    (log.create_scope(&ctx, SCOPE, E1, KeyRef { key_id: 1 })).await.expect("log scope");
+    (log.open_writer(&ctx, SCOPE, E1)).await.expect("opens");
+    let page5 = crate::types::PageKey { segment: SegmentId(1), page_no: 5 };
+    let page_body = |content: &[u8]| {
+        let mut cell = 5u32.to_le_bytes().to_vec();
+        cell.extend_from_slice(content);
+        cell
+    };
+
+    let end1 = append_page_group(&*log, &span, 0, 1, 10, &page_body(b"one")).await;
+    let _ = (store.get_page(&ctx, SCOPE, page5, end1)).await.expect("catch-up");
+    (store.set_read_floor(&ctx, SCOPE, crate::types::ReaderId(1), end1))
+        .await
+        .expect("floor");
+    let end2 = append_page_group(&*log, &span, end1.0, 2, 20, &page_body(b"two")).await;
+    let _ = (store.get_page(&ctx, SCOPE, page5, end2)).await.expect("catch-up to end2");
+
+    let at_floor = (store.get_page(&ctx, SCOPE, page5, end1)).await.expect("read at the floor");
+    assert_eq!(&at_floor.buf.as_slice()[..3], b"one", "the floor's version, not newer");
+    let at_end2 = (store.get_page(&ctx, SCOPE, page5, end2)).await.expect("read at end2");
+    assert_eq!(&at_end2.buf.as_slice()[..3], b"two");
 }
 
 /// The [`crate::page_source::DurableLsn`] view suite (§12.5): a scope

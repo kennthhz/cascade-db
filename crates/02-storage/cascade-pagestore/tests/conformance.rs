@@ -139,6 +139,22 @@ impl PageSource for Eager {
     ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
         self.0.set_read_floor(ctx, scope, reader, lsn)
     }
+
+    fn release_read_floor<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        reader: ReaderId,
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        self.0.release_read_floor(ctx, scope, reader)
+    }
+
+    fn read_floor_holders(
+        &self,
+        scope: ScopeId,
+    ) -> Result<Vec<cascade_storage_api::page_source::ReaderFloor>, StoreError> {
+        self.0.read_floor_holders(scope)
+    }
 }
 
 impl PageScopes for Eager {

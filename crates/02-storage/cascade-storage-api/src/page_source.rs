@@ -38,7 +38,12 @@ pub trait PageSource: Send + Sync {
 
     /// A reader promises it will not ask for pages below `lsn`. The page
     /// store may discard page versions below the minimum over all readers
-    /// (§4.5; page versions arrive with the managed service).
+    /// (§4.5). A floor below
+    /// [`oldest_readable_lsn`](Self::oldest_readable_lsn) is refused with
+    /// `TooOld { oldest }` and records nothing — a reader that
+    /// needs older data must resync. `ReaderId(0)` is reserved (it names
+    /// the store's own persisted promise in
+    /// [`read_floor_holders`](Self::read_floor_holders)) and is refused.
     fn set_read_floor<'a>(
         &'a self,
         ctx: &'a OpCtx<'_>,
@@ -46,6 +51,43 @@ pub trait PageSource: Send + Sync {
         reader: ReaderId,
         lsn: Lsn,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
+
+    /// The reader leaves: its floor is forgotten, and the oldest readable
+    /// LSN may rise as a result. An unknown reader is a no-op.
+    fn release_read_floor<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        reader: ReaderId,
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
+
+    /// Every registered floor of the scope, each with how far that reader
+    /// is behind the ingested LSN — the surface an operator reads to
+    /// free page-version space by releasing stuck readers.
+    fn read_floor_holders(&self, scope: ScopeId) -> Result<Vec<ReaderFloor>, StoreError>;
+}
+
+/// One registered reader's floor (§4.5): the oldest LSN the reader may
+/// still ask for, and how far behind it is.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderFloor {
+    pub reader: ReaderId,
+    /// The reader's registered floor.
+    pub lsn: Lsn,
+    /// `ingested − lsn`, saturating.
+    pub lag_bytes: u64,
+}
+
+impl ReaderFloor {
+    /// A holders-report entry. `lag_bytes` is `ingested − lsn`, saturating.
+    pub fn new(reader: ReaderId, lsn: Lsn, ingested: Lsn) -> Self {
+        Self {
+            reader,
+            lsn,
+            lag_bytes: ingested.0.saturating_sub(lsn.0),
+        }
+    }
 }
 
 /// The scope's durable LSN as compute sees it (§12.5): the end of the

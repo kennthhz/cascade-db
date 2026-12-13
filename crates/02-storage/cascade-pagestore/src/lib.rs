@@ -75,6 +75,7 @@ use cascade_rt_api::Rt;
 use cascade_storage_api::log_source::LogSource;
 use cascade_storage_api::page_source::PageSource;
 use cascade_storage_api::scope_admin::PageScopes;
+use cascade_storage_api::page_source::ReaderFloor;
 use cascade_storage_api::types::{Lineage, LogChunk, PageImage, PageKey, ReaderId};
 use cascade_storage_api::{
     BlockDevice, BlockHandle, CorruptionSite, FileName, FileId, KeyRef, OpCtx, RetentionHolder,
@@ -2727,13 +2728,13 @@ impl<D: BlockDevice, P: RedoPlan> PageSource for PageStore<D, P> {
         Self::scope(&self.st(), scope).map(|s| s.materialized)
     }
 
-    /// The **ingested** LSN, which is at or ahead of the materialized one:
-    /// the newest version of every page is in memory up to it, so any
-    /// request at or above it succeeds (§4.5 promise 5). Naming the
-    /// materialized LSN instead would promise too little between flushes —
-    /// a page changed since the last flush is held only in memory.
+    /// The **materialized** LSN while no floor is registered: everything on
+    /// disk reflects the log up to it, so any request at or above it is
+    /// answered by the newest image plus its chain, and requests below it
+    /// fail `TooOld` honestly. (With page versions the store's persisted
+    /// promise will name a lower point; the versions design, Section 6.)
     fn oldest_readable_lsn(&self, scope: ScopeId) -> Result<Lsn, StoreError> {
-        Self::scope(&self.st(), scope).map(|s| s.ingested)
+        Self::scope(&self.st(), scope).map(|s| s.materialized)
     }
 
     fn set_read_floor<'a>(
@@ -2744,13 +2745,46 @@ impl<D: BlockDevice, P: RedoPlan> PageSource for PageStore<D, P> {
         lsn: Lsn,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            // Recorded. Page versions arrive with the managed service
-            // (§6.5); until then no version is ever discarded, so no floor
-            // has anything to enforce.
+            // Recorded, unless below the oldest readable LSN: a floor the
+            // store cannot serve is refused with the honest answer, never
+            // accepted into a gap (§4.5 promise 5). ReaderId(0) is reserved
+            // for the persisted promise in the holders report.
             let mut st = self.st();
-            Self::scope_mut(&mut st, scope)?.read_floors.insert(reader, lsn);
+            let s = Self::scope_mut(&mut st, scope)?;
+            let oldest = s.materialized;
+            if lsn < oldest {
+                return Err(StoreError::TooOld { oldest });
+            }
+            if reader.0 == 0 {
+                return Err(StoreError::Unsupported("reader id 0 is reserved"));
+            }
+            s.read_floors.insert(reader, lsn);
             Ok(())
         })
+    }
+
+    fn release_read_floor<'a>(
+        &'a self,
+        _ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        reader: ReaderId,
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let mut st = self.st();
+            let s = Self::scope_mut(&mut st, scope)?;
+            s.read_floors.remove(&reader);
+            Ok(())
+        })
+    }
+
+    fn read_floor_holders(&self, scope: ScopeId) -> Result<Vec<ReaderFloor>, StoreError> {
+        let st = self.st();
+        let s = Self::scope(&st, scope)?;
+        let ingested = s.ingested;
+        Ok(s.read_floors
+            .iter()
+            .map(|(reader, lsn)| ReaderFloor::new(*reader, *lsn, ingested))
+            .collect())
     }
 }
 
@@ -3166,14 +3200,11 @@ mod tests {
         let end1 = group(&r.log, 0, 1, &[b"one"]);
         let end2 = group(&r.log, end1.0, 2, &[b"two"]);
         // As of NOW: both cells are on the page, the page LSN stamped by
-        // the last APPLIED record (commits are page-neutral — it is below
-        // the log's end), and `oldest_readable` is the ingested LSN.
+        // the last APPLIED record (commits are page-neutral, below the
+        // log's end). `oldest_readable` is the materialized LSN " 0 here,
+        // nothing flushed yet " and it is pinned below, after the flush.
         let img = get(&r.store, SCOPE, page(0), end2).expect("current");
         assert!(img.page_lsn.0 > end1.0 && img.page_lsn.0 <= end2.0);
-        assert!(
-            matches!(r.store.oldest_readable_lsn(SCOPE), Ok(oldest) if oldest == end2),
-            "anything at or above the ingested LSN is servable"
-        );
         // §6.4's chain slice, pinned: as of END1 the page carries exactly
         // the FIRST record — the second insert (end > at_lsn) is excluded,
         // and the answer is that moment's page, never a newer one. (The
@@ -3196,8 +3227,15 @@ mod tests {
 
         // `TooOld` survives where the CHAIN cannot reach: after a flush
         // the BASE image is stamped past `end1`, and a request below it
-        // has no answer (§6.5's versions are that answer, later).
+        // has no answer (§6.5's versions are that answer, landed with the
+        // page-versions work). `oldest_readable` now reports the
+        // materialized LSN.
         flush(&r.store, SCOPE).expect("materializes");
+        assert_eq!(
+            r.store.oldest_readable_lsn(SCOPE).expect("oldest"),
+            end2,
+            "the materialized LSN is the readable floor"
+        );
         assert!(
             matches!(get(&r.store, SCOPE, page(0), end1), Err(StoreError::TooOld { oldest }) if oldest == end2),
             "below the materialized base there is no answer"

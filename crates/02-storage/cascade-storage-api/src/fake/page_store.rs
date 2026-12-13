@@ -33,6 +33,10 @@ struct ScopePages {
     ingested: Lsn,
     durable_view: Lsn,
     pages: HashMap<PageKey, (Vec<u8>, Lsn)>, // image, page LSN (end, S17)
+    /// Every intermediate image: (page LSN after applying, image). The
+    /// fake is a test oracle, so it keeps everything and serves old reads
+    /// exactly " the real store's version log in miniature.
+    history: HashMap<PageKey, Vec<(Lsn, Vec<u8>)>>,
     read_floors: HashMap<ReaderId, Lsn>,
     dropped: bool,
 }
@@ -43,6 +47,7 @@ impl Default for ScopePages {
             ingested: Lsn(0),
             durable_view: Lsn(0),
             pages: HashMap::new(),
+            history: HashMap::new(),
             read_floors: HashMap::new(),
             dropped: false,
         }
@@ -108,6 +113,11 @@ impl<S: LogSource + ?Sized> MemPageStore<S> {
                 for page in (self.route)(&d.record) {
                     let entry = scope_state.pages.entry(page).or_insert_with(|| (vec![0u8; cascade_types::PAGE_SIZE], Lsn(0)));
                     (self.apply)(&mut entry.0, &mut entry.1, &d.record, record_lsn);
+                    scope_state
+                        .history
+                        .entry(page)
+                        .or_default()
+                        .push((entry.1, entry.0.clone()));
                 }
                 at += d.total;
                 scope_state.ingested = Lsn(record_lsn.0 + d.total as u64);
@@ -138,24 +148,24 @@ impl<S: LogSource + ?Sized> PageSource for MemPageStore<S> {
             self.catch_up(scope, at_lsn)?;
             let st = self.state.lock().expect("page store lock");
             let scope_state = st.get(&scope).ok_or(StoreError::UnknownScope(scope))?;
-            match scope_state.pages.get(&page) {
+            // The newest version at or below `at_lsn`; none means the
+            // page's records all end above the ask, so the page is zeros
+            // (§4.5 promise 4). The fake keeps every intermediate image, so
+            // old reads are exact.
+            let version = scope_state
+                .history
+                .get(&page)
+                .and_then(|vs| vs.iter().rev().find(|(lsn, _)| *lsn <= at_lsn))
+                .cloned();
+            match version {
                 None => Ok(PageImage {
                     buf: cascade_types::AlignedBuf::zeroed(cascade_types::PAGE_SIZE),
                     page_lsn: Lsn(0),
                 }),
-                Some((image, page_lsn)) => {
-                    if *page_lsn > at_lsn {
-                        // Without page versions the stored image is the only
-                        // one; newer-than-requested is TooOld, never a
-                        // silently-newer answer (§4.5 promise 5).
-                        return Err(StoreError::TooOld { oldest: scope_state.ingested });
-                    }
+                Some((page_lsn, image)) => {
                     let mut buf = cascade_types::AlignedBuf::zeroed(cascade_types::PAGE_SIZE);
-                    buf.as_mut_slice().copy_from_slice(image);
-                    Ok(PageImage {
-                        buf,
-                        page_lsn: *page_lsn,
-                    })
+                    buf.as_mut_slice().copy_from_slice(&image);
+                    Ok(PageImage { buf, page_lsn })
                 }
             }
         })
@@ -183,9 +193,42 @@ impl<S: LogSource + ?Sized> PageSource for MemPageStore<S> {
         Box::pin(async move {
             let mut st = self.state.lock().expect("page store lock");
             let scope_state = st.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
+            let oldest = scope_state.ingested;
+            if lsn < oldest {
+                return Err(StoreError::TooOld { oldest });
+            }
+            if reader.0 == 0 {
+                return Err(StoreError::Unsupported("reader id 0 is reserved"));
+            }
             scope_state.read_floors.insert(reader, lsn);
             Ok(())
         })
+    }
+
+    fn release_read_floor<'a>(
+        &'a self,
+        _ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        reader: ReaderId,
+    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().expect("page store lock");
+            let scope_state = st.get_mut(&scope).ok_or(StoreError::UnknownScope(scope))?;
+            scope_state.read_floors.remove(&reader);
+            Ok(())
+        })
+    }
+
+    fn read_floor_holders(&self, scope: ScopeId) -> Result<Vec<crate::page_source::ReaderFloor>, StoreError> {
+        let st = self.state.lock().expect("page store lock");
+        let scope_state = st.get(&scope).ok_or(StoreError::UnknownScope(scope))?;
+        Ok(scope_state
+            .read_floors
+            .iter()
+            .map(|(reader, lsn)| {
+                crate::page_source::ReaderFloor::new(*reader, *lsn, scope_state.ingested)
+            })
+            .collect())
     }
 }
 

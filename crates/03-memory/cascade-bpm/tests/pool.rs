@@ -222,6 +222,22 @@ impl PageSource for CountingSource {
     ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
         self.inner.set_read_floor(ctx, scope, reader, lsn)
     }
+
+    fn release_read_floor<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        reader: cascade_storage_api::ReaderId,
+    ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
+        self.inner.release_read_floor(ctx, scope, reader)
+    }
+
+    fn read_floor_holders(
+        &self,
+        scope: ScopeId,
+    ) -> Result<Vec<cascade_storage_api::page_source::ReaderFloor>, StoreError> {
+        self.inner.read_floor_holders(scope)
+    }
 }
 
 // --- shape -------------------------------------------------------------------
@@ -967,6 +983,22 @@ impl PageSource for TooOldFirst {
         lsn: Lsn,
     ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
         self.inner.set_read_floor(ctx, scope, reader, lsn)
+    }
+
+    fn release_read_floor<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        reader: cascade_storage_api::ReaderId,
+    ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
+        self.inner.release_read_floor(ctx, scope, reader)
+    }
+
+    fn read_floor_holders(
+        &self,
+        scope: ScopeId,
+    ) -> Result<Vec<cascade_storage_api::page_source::ReaderFloor>, StoreError> {
+        self.inner.read_floor_holders(scope)
     }
 }
 
