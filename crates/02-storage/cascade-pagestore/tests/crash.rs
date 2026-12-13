@@ -22,7 +22,8 @@ use cascade_storage_api::log_source::{LogSource, LogSubscription};
 use cascade_storage_api::page_source::PageSource;
 use cascade_storage_api::types::LogChunk;
 use cascade_storage_api::{HolderReport, OpCtx, RetentionHolder, StoreError};
-use cascade_types::{Hlc, LocalBoxFuture, Lsn, ScopeId};
+use cascade_types::{Hlc, LocalBoxFuture, Lsn, ScopeId, SegmentId, TxnId, VersionWord};
+use cascade_wal_format::WalRecord;
 use futures_lite::future::block_on;
 
 use common::*;
@@ -817,4 +818,229 @@ fn a_group_ingested_mid_snapshot_is_not_lost_by_the_batch_header() {
             "{at}: the cut must put recovery through the batch ({verified} pages)"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The heap-dml family: cuts on an update/delete/prune log (S06) and the
+// soak extended to the same workloads (S07).
+// ---------------------------------------------------------------------------
+
+/// One heap-DML cycle on a fresh page: a HOT update, a delete, the
+/// whole-chain-death prune, vacuum, and slot reuse. All records name
+/// their page; the reference replays them through the primitives.
+fn heap_dml_cycle(wl: &mut Workload, node: &Node<CutDevice>, base: u32, xid: u64) {
+    // The cycles' own segment: the heap-DML era never shares a segment
+    // with the type-5 era (heap-dml D2 — the two eras of one log are
+    // cleanly ordered, and the fill cursor folds record-10's lengths
+    // only where no type-5 insert can follow).
+    let seg = SegmentId(5);
+    let ins = |slot: u16, payload: &[u8]| WalRecord::HeapInsertV2 {
+        xid,
+        segment: seg,
+        page_no: base,
+        slot,
+        cell: cascade_page::encode_cell(VersionWord::uncommitted(TxnId(xid)), payload)
+            .expect("fits"),
+    };
+    let stamp = |slot: u16, clear: bool| WalRecord::HeapStampDeleter {
+        xid,
+        segment: seg,
+        page_no: base,
+        slot,
+        xmax: VersionWord::uncommitted(TxnId(xid)).0,
+        next_flags: 0,
+        clear_next: clear,
+    };
+    let relink = |slot: u16, next: u64| WalRecord::HeapRelink {
+        xid,
+        segment: seg,
+        page_no: base,
+        slot,
+        next,
+    };
+    // Two rows (slots 0, 1); HOT update of slot 0 -> slot 2; delete of
+    // slot 1 (chain cleared); prune: root 0's chain (0 -> 2) survives, so
+    // the root redirects and slot 1 frees; vacuum frees 1; reuse fills 1.
+    let hot_link = cascade_page::NextWord::chain(base, 2, cascade_page::NEXT_HEAP_ONLY).0;
+    wl.push_records(
+        node,
+        SCOPE,
+        &[
+            ins(0, b"cycle-row-a"),
+            ins(1, b"cycle-row-b"),
+            stamp(0, false),
+            relink(0, hot_link),
+            ins(2, b"cycle-row-a2"),
+            WalRecord::CommitTxn { xid, commit_ts: Hlc(xid) },
+        ],
+    )
+    .expect("cycle appends");
+    wl.push_records(node, SCOPE, &[stamp(1, true), WalRecord::CommitTxn { xid, commit_ts: Hlc(xid) }])
+        .expect("cycle appends");
+    wl.push_records(
+        node,
+        SCOPE,
+        &[
+            WalRecord::HeapPrune {
+                xid,
+                segment: seg,
+                page_no: base,
+                free: vec![1],
+                redirects: vec![(0, 2)],
+                relink: vec![],
+            },
+            WalRecord::HeapSlotFree { xid, segment: seg, page_no: base, slot: 1 },
+            ins(1, b"cycle-reuse"),
+            WalRecord::CommitTxn { xid, commit_ts: Hlc(xid) },
+        ],
+    )
+    .expect("cycle appends");
+}
+
+/// A node whose stretch mixes type-5 inserts with heap-DML cycles, all
+/// durable, nothing flushed.
+fn phase_heap_dml(dev: Arc<CutDevice>) -> (Node<CutDevice>, Workload) {
+    let node = boot(dev.clone(), plain());
+    create_scope(&node, SCOPE);
+    let mut wl = Workload::new(0x0D0C0);
+    for _ in 0..30 {
+        wl.push_random(&node, SCOPE).expect("appends");
+    }
+    for cycle in 0..4u64 {
+        heap_dml_cycle(&mut wl, &node, 10 + cycle as u32, 100 + cycle);
+    }
+    (node, wl)
+}
+
+/// S06 — the update/delete/prune log crashes at every operation of one
+/// flush, exactly as the type-5 log does, and every reopening serves the
+/// replay byte for byte.
+#[test]
+fn heap_dml_cuts_at_every_flush_operation_s06() {
+    // How many operations one flush of the mixed log performs.
+    let ops = {
+        let dev = Arc::new(CutDevice::new(0, false));
+        let (node, wl) = phase_heap_dml(dev.clone());
+        catch_up(&node, SCOPE, wl.reference.end).expect("ingests");
+        let before = dev.ops();
+        flush(&node, SCOPE).expect("flushes");
+        dev.ops() - before
+    };
+    assert!(ops > 8, "a flush is a protocol: {ops} operations");
+
+    for after in [false, true] {
+        for cut in 1..=ops + 1 {
+            let at = format!("cut {cut} of {ops}, after={after}");
+            let dev = Arc::new(CutDevice::new(cut.wrapping_mul(7919) ^ u64::from(after), after));
+            let (node, mut wl) = phase_heap_dml(dev.clone());
+            catch_up(&node, SCOPE, wl.reference.end).expect("ingests");
+
+            dev.arm(cut);
+            let outcome = flush(&node, SCOPE);
+            if cut <= ops {
+                assert!(dev.crashed(), "{at}: the cut must land");
+                assert!(
+                    matches!(outcome, Err(StoreError::Io(_))),
+                    "{at}: the flush reports it, got {outcome:?}"
+                );
+            } else {
+                assert!(outcome.is_ok(), "{at}: past the ops, the flush lands");
+            }
+            drop(node);
+            dev.revive();
+
+            // Reopen: whatever survived is recovered, and every page is
+            // the replay of the acknowledged log.
+            let node = boot(dev.clone(), plain());
+            let materialized = node.pages.materialized_lsn(SCOPE).expect("the scope");
+            assert!(
+                materialized <= wl.reference.end,
+                "{at}: the manifest names a real point"
+            );
+            catch_up(&node, SCOPE, wl.reference.end).expect("{at}: catches up");
+            verify_whole(&node, SCOPE, &wl.reference, wl.reference.end);
+            let _ = materialized;
+
+            // The store keeps going with more heap-DML work.
+            heap_dml_cycle(&mut wl, &node, 30, 900);
+            catch_up(&node, SCOPE, wl.reference.end).expect("{at}: ingests");
+            flush(&node, SCOPE).expect("{at}: flushes");
+            drop(node);
+            dev.plain_crash(cut + 1);
+            dev.revive();
+            let node = boot(dev.clone(), plain());
+            verify_whole(&node, SCOPE, &wl.reference, wl.reference.end);
+        }
+    }
+}
+
+/// S07 — the 240-seed soak extended to update/delete/prune workloads:
+/// every seed mixes type-5 groups with heap-DML cycles, crashes at a
+/// random step, and every reopening serves the replay.
+#[test]
+fn heap_dml_random_cuts_across_a_long_run_s07() {
+    let mut crashed = 0u32;
+    let mut verified_pages = 0usize;
+    for seed in 0..240u64 {
+        let after = seed % 2 == 0;
+        let dev = Arc::new(CutDevice::new(seed.wrapping_mul(2_654_435_761) | 1, after));
+        let config = squeezed(3, 5);
+        let node = boot(dev.clone(), config.clone());
+        create_scope(&node, SCOPE);
+        let mut wl = Workload::new(seed.wrapping_mul(94_696_979) | 1);
+
+        let steps = 30 + seed % 50;
+        let arm_at = seed % steps;
+        let arm_ops = 1 + (seed * 13) % 40;
+        let cycle = std::cell::Cell::new(0u64);
+        let mut hit = false;
+        for step in 0..steps {
+            if step == arm_at {
+                dev.arm(arm_ops);
+            }
+            let outcome = match step % 8 {
+                0..=3 => wl.push_random(&node, SCOPE).map(|_| ()),
+                4 => {
+                    let c = cycle.get();
+                    cycle.set(c + 1);
+                    heap_dml_cycle(&mut wl, &node, 20 + c as u32 * 3, 500 + c);
+                    Ok(())
+                }
+                5 => catch_up(&node, SCOPE, wl.reference.end),
+                6 => flush(&node, SCOPE).map(|_| ()),
+                _ => catch_up(&node, SCOPE, wl.reference.end),
+            };
+            match outcome {
+                Ok(()) => {}
+                Err(StoreError::Io(_)) => {
+                    assert!(
+                        dev.crashed(),
+                        "seed {seed}, step {step}: only a crash fails an operation"
+                    );
+                    hit = true;
+                    break;
+                }
+                Err(e) => panic!("seed {seed}, step {step}: {e:?}"),
+            }
+        }
+        let end = wl.reference.end;
+        drop(node);
+        if hit {
+            crashed += 1;
+        } else {
+            dev.plain_crash(seed + 1);
+        }
+        dev.revive();
+
+        let node = boot(dev.clone(), config);
+        // The design's S06 row: reopen AND CATCH UP — the reopened store
+        // replays the durable log's remainder before it is read.
+        catch_up(&node, SCOPE, end).expect("the reopened store catches up");
+        verified_pages += verify_whole(&node, SCOPE, &wl.reference, end);
+        let stats = node.pages.stats(SCOPE).unwrap();
+        assert_eq!(stats.ingested, end, "seed {seed}");
+        assert!(stats.materialized <= end, "seed {seed}");
+    }
+    assert!(crashed >= 20, "the run crashed often enough: {crashed}");
+    assert!(verified_pages > 2000, "pages verified after crashes: {verified_pages}");
 }

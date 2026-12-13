@@ -412,3 +412,90 @@ fn a_prune_never_disturbs_the_routing_laws_s05() {
     verify(&node, ScopeId(8), &wl_b.reference, wl_b.reference.end);
 }
 
+/// S08 — the aborted insert: a row created and deleted inside one never-
+/// committed group. The page store applies BOTH records (redo is
+/// transaction-blind; the engine's abort is a visibility fact, not a
+/// page one), and a later committed prune removes the bytes — an aborted
+/// row's bytes never leak into a served page past its prune.
+#[test]
+fn an_aborted_inserts_bytes_leave_with_the_prune_s08() {
+    let node = boot(Arc::new(MemBlockDevice::new()), no_backpressure(64));
+    create_scope(&node, SCOPE);
+    let mut wl = Workload::new(0x0D08);
+
+    // The never-committed group: the insert and its own delete. The last
+    // record carries the group-end flag — and it is an ABORT, not a
+    // commit. The store cannot tell; it applies both page records.
+    let aborted = vec![
+        insert10(30, 0, 0, b"never-visible"),
+        stamp11(30, 0, 0, true),
+        WalRecord::AbortTxn { xid: 30 },
+    ];
+    wl.push_records(&node, SCOPE, &aborted).expect("the aborted group appends");
+    catch_up(&node, SCOPE, wl.reference.end).expect("ingests");
+
+    // The page shows the slot as the leader's image did: a live cell
+    // whose deleter word is stamped and whose chain is cleared — the
+    // engine's visibility rules keep it invisible; the bytes are there.
+    let page = page_of(
+        &node,
+        SCOPE,
+        PageKey {
+            segment: SegmentId(SEG),
+            page_no: 0,
+        },
+        wl.reference.end,
+    );
+    let view = cascade_page::PageView::parse(page.buf.as_slice().try_into().expect("sized"))
+        .expect("parses");
+    let st = view.slot_state(0).expect("state");
+    assert!(matches!(st, cascade_page::SlotState::Live(_)), "the slot is still a live cell: {st:?}");
+    let cell = view.cell(0).expect("the cell reads");
+    assert_eq!(cell.xmax, VersionWord::uncommitted(TxnId(30)), "the deleter word is stamped");
+    assert_eq!(cell.next, cascade_page::NextWord::NONE, "the chain is cleared");
+
+    // The committed prune frees the slot; the bytes leave the page.
+    wl.push_records(
+        &node,
+        SCOPE,
+        &[
+            WalRecord::HeapPrune {
+                xid: 31,
+                segment: SegmentId(SEG),
+                page_no: 0,
+                free: vec![0],
+                redirects: vec![],
+                relink: vec![],
+            },
+            commit(31),
+        ],
+    )
+    .expect("the prune appends");
+    catch_up(&node, SCOPE, wl.reference.end).expect("ingests");
+    let page = page_of(
+        &node,
+        SCOPE,
+        PageKey {
+            segment: SegmentId(SEG),
+            page_no: 0,
+        },
+        wl.reference.end,
+    );
+    let view = cascade_page::PageView::parse(page.buf.as_slice().try_into().expect("sized"))
+        .expect("parses");
+    assert!(
+        matches!(
+            view.slot_state(0),
+            Ok(cascade_page::SlotState::Dead) | Ok(cascade_page::SlotState::Unused)
+        ),
+        "the prune parked the slot: {:?}",
+        view.slot_state(0)
+    );
+    // No "never-visible" bytes anywhere in the cell region.
+    let region = &page.buf.as_slice()[cascade_page::SLOTS_BASE + 2..];
+    assert!(
+        region.windows(13).all(|w| w != b"never-visible"),
+        "the aborted row's bytes leaked into the served page"
+    );
+    verify(&node, SCOPE, &wl.reference, wl.reference.end);
+}
