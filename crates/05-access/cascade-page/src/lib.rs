@@ -137,6 +137,78 @@ const _: () = assert!(CELL_FIXED == 26);
 /// between [`SLOTS_BASE`] and the page tail.
 const MAX_SLOTS: usize = (PAGE_SIZE - SLOTS_BASE) / 2;
 
+/// The redirect marker's high bit (D1): a slot value with bit 15 set and
+/// bit 14 clear is `Redirect` — `SLOT_REDIRECT | target_slot`.
+pub const SLOT_REDIRECT: u16 = 0x8000;
+/// The dead marker (D1), exact: storage gone, index cleanup pending.
+pub const SLOT_DEAD: u16 = 0xC000;
+/// The unused marker (D1), exact: released by vacuum, free for reuse.
+pub const SLOT_UNUSED: u16 = 0xE000;
+
+/// One legal slot state (page design D1). A slot's u16 value has four
+/// meanings: a live cell's byte offset, a redirect marker, or one of two
+/// exact markers. Legal cell offsets are `< PAGE_SIZE = 0x2000`, so bits
+/// 13–15 are always zero in a live value — the marker space was free
+/// without moving a byte. Decode order: bit 15 clear → [`SlotState::Live`];
+/// else bit 14 clear → [`SlotState::Redirect`]; else the exact words
+/// [`SLOT_DEAD`] / [`SLOT_UNUSED`] (any stray low bits are not a legal
+/// encoding — a buggy encoder loses its bits to a refusal, not to a
+/// silently reinterpreted marker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotState {
+    /// A live cell at this byte offset (today's only state before D1).
+    Live(u16),
+    /// A redirect marker: the slot's HOT chain root now points at the
+    /// newest same-page version, `target < slot_count`, which must be
+    /// live — validated at [`PageView::parse`].
+    Redirect(u16),
+    /// No storage; index entries pointing here are vacuum's to clean.
+    Dead,
+    /// Released; the slot is free for [`PageMut::append_into`].
+    Unused,
+}
+
+impl SlotState {
+    /// Decodes a raw slot-array u16. `None` = not a legal offset or
+    /// marker under the D1 encoding (stray bits set in a marker word).
+    pub fn from_raw(raw: u16) -> Option<SlotState> {
+        match raw {
+            v if v < SLOT_REDIRECT => Some(SlotState::Live(v)),
+            v if v < SLOT_DEAD => Some(SlotState::Redirect(v & 0x7FFF)),
+            SLOT_DEAD => Some(SlotState::Dead),
+            SLOT_UNUSED => Some(SlotState::Unused),
+            _ => None,
+        }
+    }
+
+    /// Encodes the state back into the slot-array u16 — the inverse of
+    /// [`SlotState::from_raw`]. Panics on an impossible field (an offset
+    /// that would read as a marker; a redirect target that would set
+    /// bit 14). [`MAX_SLOTS`] keeps every legal target far below that.
+    pub fn encode(self) -> u16 {
+        match self {
+            SlotState::Live(off) => {
+                assert!(off < SLOT_REDIRECT, "offset {off} collides with the marker space");
+                off
+            }
+            SlotState::Redirect(target) => {
+                assert!(
+                    target < 0x4000,
+                    "redirect target {target} collides with the Dead marker space"
+                );
+                SLOT_REDIRECT | target
+            }
+            SlotState::Dead => SLOT_DEAD,
+            SlotState::Unused => SLOT_UNUSED,
+        }
+    }
+
+    /// True only for [`SlotState::Live`].
+    pub fn is_live(self) -> bool {
+        matches!(self, SlotState::Live(_))
+    }
+}
+
 /// Everything [`parse`] can refuse. `Malformed` carries the reason — a
 /// corrupt page image must never reach an access method as data.
 #[derive(Debug, Error)]
@@ -151,6 +223,10 @@ pub enum PageError {
     CellTooLarge,
     #[error("page full: no room for another cell between the slot array and the cell region")]
     Full,
+    #[error("slot {slot} is a {state:?} marker, not a live cell")]
+    SlotNotLive { slot: u16, state: SlotState },
+    #[error("slot {slot} is {state:?}, not free for reuse")]
+    SlotNotFree { slot: u16, state: SlotState },
     #[error("malformed page image: {0}")]
     Malformed(&'static str),
 }
@@ -274,16 +350,42 @@ impl<'a> PageView<'a> {
             ));
         }
         for i in 0..slot_count {
-            let off = rd_u16(buf, SLOTS_BASE + 2 * i) as usize;
-            if !(free_offset..PAGE_SIZE).contains(&off) {
-                return Err(PageError::Malformed("slot points outside the cell region"));
-            }
-            let len = rd_u16(buf, off) as usize;
-            if len < CELL_FIXED {
-                return Err(PageError::Malformed("cell shorter than its fixed part"));
-            }
-            if off + len > PAGE_SIZE {
-                return Err(PageError::Malformed("cell runs past the page tail"));
+            let raw = rd_u16(buf, SLOTS_BASE + 2 * i);
+            // D1: markers are valid slot states, not corruption. Each state
+            // carries its own structural rule; the decode itself refuses an
+            // impossible encoding (stray bits in a marker word).
+            let state = SlotState::from_raw(raw).ok_or(PageError::Malformed(
+                "slot value is neither a legal offset nor a legal marker",
+            ))?;
+            match state {
+                SlotState::Live(off) => {
+                    let off = off as usize;
+                    if !(free_offset..PAGE_SIZE).contains(&off) {
+                        return Err(PageError::Malformed("slot points outside the cell region"));
+                    }
+                    let len = rd_u16(buf, off) as usize;
+                    if len < CELL_FIXED {
+                        return Err(PageError::Malformed("cell shorter than its fixed part"));
+                    }
+                    if off + len > PAGE_SIZE {
+                        return Err(PageError::Malformed("cell runs past the page tail"));
+                    }
+                }
+                SlotState::Redirect(target) => {
+                    if target as usize >= slot_count {
+                        return Err(PageError::Malformed("redirect target out of range"));
+                    }
+                    // The target must be a live cell: redirect-to-redirect
+                    // is malformed, and a redirect at a Dead/Unused slot
+                    // would send reads at no storage.
+                    let t = rd_u16(buf, SLOTS_BASE + 2 * target as usize);
+                    if !SlotState::from_raw(t).is_some_and(SlotState::is_live) {
+                        return Err(PageError::Malformed(
+                            "redirect target is not a live cell",
+                        ));
+                    }
+                }
+                SlotState::Dead | SlotState::Unused => {}
             }
         }
         Ok(PageView { buf })
@@ -304,13 +406,46 @@ impl<'a> PageView<'a> {
         rd_u16(self.buf, 6) as usize - (SLOTS_BASE + 2 * self.slot_count())
     }
 
-    /// Cell `slot`, bounds-checked (post-[`parse`] this cannot fail, but the
-    /// accessor stays total for API honesty).
+    /// The D1 state of slot `slot` — live offset, redirect target, or one
+    /// of the exact markers. Bounds-checked; post-[`parse`] the decode
+    /// cannot fail, but the accessor stays total for API honesty.
+    pub fn slot_state(&self, slot: usize) -> Result<SlotState, PageError> {
+        if slot >= self.slot_count() {
+            return Err(PageError::Malformed("slot index out of range"));
+        }
+        read_slot_state(self.buf, slot)
+    }
+
+    /// Every slot with its state, in slot order — the maintenance and
+    /// prune-planning view ([`iter`](PageView::iter) stays live-only for
+    /// scans).
+    pub fn slots(&self) -> impl Iterator<Item = (u16, SlotState)> + '_ {
+        (0..self.slot_count()).map(move |i| {
+            (
+                i as u16,
+                self.slot_state(i).expect("parse validated every slot encoding"),
+            )
+        })
+    }
+
+    /// Cell `slot`, bounds-checked and marker-aware (D1): a Redirect,
+    /// Dead, or Unused slot refuses with [`PageError::SlotNotLive`] —
+    /// never a marker word misread as an offset (which would point past
+    /// the page). (Post-[`parse`] the decode cannot fail, but the
+    /// accessor stays total for API honesty.)
     pub fn cell(&self, slot: usize) -> Result<CellRef<'a>, PageError> {
         if slot >= self.slot_count() {
             return Err(PageError::Malformed("slot index out of range"));
         }
-        let off = rd_u16(self.buf, SLOTS_BASE + 2 * slot) as usize;
+        let off = match read_slot_state(self.buf, slot)? {
+            SlotState::Live(off) => off as usize,
+            state @ (SlotState::Redirect(_) | SlotState::Dead | SlotState::Unused) => {
+                return Err(PageError::SlotNotLive {
+                    slot: slot as u16,
+                    state,
+                })
+            }
+        };
         let len = rd_u16(self.buf, off) as usize;
         Ok(CellRef {
             xmin: VersionWord::from_raw(rd_u64(self.buf, off + 2)),
@@ -320,12 +455,13 @@ impl<'a> PageView<'a> {
         })
     }
 
-    /// Cells in slot order (insertion order — cells grow downward, slots up).
+    /// Live cells in slot order (insertion order — cells grow downward,
+    /// slots up). Scan semantics: marker slots are skipped, never surfaced
+    /// as cells.
     pub fn iter(&self) -> impl Iterator<Item = CellRef<'a>> + '_ {
-        (0..self.slot_count()).map(move |i| {
-            // Parse validated every cell; the unwrap documents that
-            // invariant rather than re-deriving it.
-            self.cell(i).expect("parse validated every slot")
+        self.slots().filter_map(move |(slot, state)| match state {
+            SlotState::Live(_) => self.cell(slot as usize).ok(),
+            _ => None,
         })
     }
 }
@@ -335,6 +471,15 @@ impl<'a> PageView<'a> {
 #[derive(Debug)]
 pub struct PageMut<'a> {
     buf: &'a mut [u8; PAGE_SIZE],
+}
+
+/// The D1 state of slot `idx`, bounds-unchecked (callers range-check
+/// first). `Malformed` on an impossible encoding — reachable only before
+/// [`parse`] has validated the image.
+fn read_slot_state(buf: &[u8; PAGE_SIZE], idx: usize) -> Result<SlotState, PageError> {
+    SlotState::from_raw(rd_u16(buf, SLOTS_BASE + 2 * idx)).ok_or(PageError::Malformed(
+        "slot value is neither a legal offset nor a legal marker",
+    ))
 }
 
 fn wr_u16(buf: &mut [u8; PAGE_SIZE], off: usize, v: u16) {
@@ -414,25 +559,82 @@ impl<'a> PageMut<'a> {
     /// Stamps the deleter word on an existing cell (the format-level §12
     /// delete/update step; the engine semantics that decide *when* —
     /// conflict checks, WAL records — are the heap engine's). Panics on an
-    /// out-of-range slot.
-    pub fn set_xmax(&mut self, slot: u16, word: VersionWord) {
-        let off = self.cell_offset(slot);
+    /// out-of-range slot (a programmer error); refuses a marker slot with
+    /// [`PageError::SlotNotLive`] (a data state — D1's marker-aware
+    /// accessor law).
+    pub fn set_xmax(&mut self, slot: u16, word: VersionWord) -> Result<(), PageError> {
+        let off = self.live_cell_offset(slot)?;
         wr_u64(self.buf, off + 10, word.0);
+        Ok(())
     }
 
     /// Sets the chain word on an existing cell (the §12 update step: the old
-    /// tuple points at the newer version). Panics on an out-of-range slot.
-    pub fn set_next(&mut self, slot: u16, word: NextWord) {
-        let off = self.cell_offset(slot);
+    /// tuple points at the newer version). Panics on an out-of-range slot
+    /// (a programmer error); refuses a marker slot with
+    /// [`PageError::SlotNotLive`] (a data state — D1's marker-aware
+    /// accessor law).
+    pub fn set_next(&mut self, slot: u16, word: NextWord) -> Result<(), PageError> {
+        let off = self.live_cell_offset(slot)?;
         wr_u64(self.buf, off + 18, word.0);
+        Ok(())
     }
 
-    fn cell_offset(&self, slot: u16) -> usize {
+    /// Fills an `Unused` slot with a fresh cell (the D1 slot-reuse step:
+    /// insert reclaims vacuum-released slots, engine picks lowest-first
+    /// for replay-friendly determinism). The slot array does NOT grow —
+    /// `slot_count` is unchanged and the slot's index keeps its identity.
+    /// Cell bytes are carved from the tail region exactly as
+    /// [`PageMut::append_cell`] carves them; `free_offset` moves down; the
+    /// `page_lsn` is NOT touched (same law as `append_cell`). Refuses a
+    /// non-`Unused` slot with [`PageError::SlotNotFree`] — a live slot
+    /// must never be silently reused onto a reachable row — and an
+    /// out-of-range slot with `Malformed` (a record-named slot is data,
+    /// so the refusal is diagnosable, not a panic).
+    pub fn append_into(&mut self, slot: u16, xmin: VersionWord, payload: &[u8]) -> Result<(), PageError> {
+        let cell_len = CELL_FIXED + payload.len();
+        if cell_len > u16::MAX as usize {
+            return Err(PageError::CellTooLarge);
+        }
+        let idx = slot as usize;
+        if idx >= self.slot_count() {
+            return Err(PageError::Malformed("slot index out of range"));
+        }
+        match read_slot_state(self.buf, idx)? {
+            SlotState::Unused => {}
+            state => return Err(PageError::SlotNotFree { slot, state }),
+        }
+        let slot_array_end = SLOTS_BASE + 2 * idx;
+        // The cell may start at the slot array's end but never inside the
+        // array itself (the entries behind `slot_array_end` belong to
+        // other slots).
+        let new_free = match self.free_offset().checked_sub(cell_len) {
+            Some(f) if f >= slot_array_end => f,
+            _ => return Err(PageError::Full),
+        };
+        wr_u16(self.buf, new_free, cell_len as u16);
+        wr_u64(self.buf, new_free + 2, xmin.0);
+        wr_u64(self.buf, new_free + 10, 0); // xmax: live
+        wr_u64(self.buf, new_free + 18, 0); // next: chain ends
+        self.buf[new_free + CELL_FIXED..new_free + cell_len].copy_from_slice(payload);
+        wr_u16(self.buf, slot_array_end, new_free as u16);
+        wr_u16(self.buf, 6, new_free as u16);
+        Ok(())
+    }
+
+    /// The cell's byte offset for slot `slot`, refusing markers — the one
+    /// helper every slot-taking mutator goes through (D1's marker-aware
+    /// accessor law). Panics on an out-of-range slot (a programmer
+    /// error, as the mutators' docs have always said); returns
+    /// [`PageError::SlotNotLive`] for a marker (a data state).
+    fn live_cell_offset(&self, slot: u16) -> Result<usize, PageError> {
         assert!(
             (slot as usize) < self.slot_count(),
             "slot out of range"
         );
-        rd_u16(self.buf, SLOTS_BASE + 2 * slot as usize) as usize
+        match read_slot_state(self.buf, slot as usize)? {
+            SlotState::Live(off) => Ok(off as usize),
+            state => Err(PageError::SlotNotLive { slot, state }),
+        }
     }
 
     pub fn page_lsn(&self) -> u64 {
@@ -572,11 +774,12 @@ mod tests {
             let s = p
                 .append_cell(VersionWord::uncommitted(TxnId(5)), b"row")
                 .unwrap();
-            p.set_xmax(s, VersionWord::committed(commit_ts));
+            p.set_xmax(s, VersionWord::committed(commit_ts)).unwrap();
             p.set_next(
                 s,
                 NextWord::chain(0x0102_0304, 0x0506, NEXT_HEAP_ONLY | NEXT_HAS_TOAST),
-            );
+            )
+            .unwrap();
         }
         let cell = PageView::parse(&img).unwrap().cell(0).unwrap();
         assert_eq!(cell.xmax, VersionWord::committed(commit_ts));
@@ -620,7 +823,7 @@ mod tests {
     fn set_xmax_refuses_out_of_range_slot() {
         let mut img = [0u8; PAGE_SIZE];
         let mut p = PageMut::init(&mut img);
-        p.set_xmax(0, VersionWord::EMPTY);
+        let _ = p.set_xmax(0, VersionWord::EMPTY);
     }
 
     /// Zero-payload fills until the two growth regions touch, at an exact

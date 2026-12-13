@@ -211,6 +211,18 @@ pub fn apply_record(
         WalRecord::UnloggedMarker => Err(RedoError::UnsupportedRecord(
             "UnloggedMarker (type 9): no page apply exists until its payload shape does",
         )),
+        // The heap DML family (types 10-14) is logged end to end but its
+        // page-level replay lands with the heap-dml redo slice (heap-dml
+        // design Tasks 3-4). Like BulkLoad, guessing that these touch
+        // nothing would let a store advance past a page change it never
+        // applied — loud refusal until the apply exists.
+        WalRecord::HeapInsertV2 { .. }
+        | WalRecord::HeapStampDeleter { .. }
+        | WalRecord::HeapRelink { .. }
+        | WalRecord::HeapPrune { .. }
+        | WalRecord::HeapSlotFree { .. } => Err(RedoError::UnsupportedRecord(
+            "heap DML (types 10-14): page-level replay lands with the heap-dml redo slice",
+        )),
     }
 }
 

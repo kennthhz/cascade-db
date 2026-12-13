@@ -7,6 +7,7 @@
 //! back through the page.
 
 use cascade_page::{
+    SLOTS_BASE, SLOT_DEAD, SLOT_REDIRECT, SLOT_UNUSED, SlotState,
     encode_cell, is_initialized, parse_cell, NextWord, PageError, PageMut, PageView, CELL_FIXED,
     NEXT_HAS_NEXT, NEXT_HAS_TOAST,
 };
@@ -163,8 +164,9 @@ fn mutators_stamp_through_the_page_and_read_back() {
     let mut page = PageMut::init(&mut buf);
     let slot = page.append_cell(VW::uncommitted(TxnId(3)), b"row").expect("fits");
 
-    page.set_xmax(slot, VW::committed(Hlc(0x4242)));
-    page.set_next(slot, NextWord::chain(5, 1, NEXT_HAS_TOAST));
+    page.set_xmax(slot, VW::committed(Hlc(0x4242))).expect("live slot");
+    page.set_next(slot, NextWord::chain(5, 1, NEXT_HAS_TOAST))
+        .expect("live slot");
     let view = page.view().expect("views");
     let c = view.cell(slot as usize).expect("cell");
     assert_eq!(c.xmax, VW::committed(Hlc(0x4242)));
@@ -179,7 +181,7 @@ fn mutators_stamp_through_the_page_and_read_back() {
 
     // Back to chain-end: NONE is the encoded zero, and without HAS_NEXT
     // set the remaining bits are ignored by construction.
-    page.set_next(slot, NextWord::NONE);
+    page.set_next(slot, NextWord::NONE).expect("live slot");
     let view = page.view().expect("views");
     assert_eq!(view.cell(slot as usize).expect("cell").next, NextWord::NONE);
     assert!(!NextWord::from_raw(0xABCD).has_next(), "no HAS_NEXT bit");
@@ -208,7 +210,7 @@ fn mutators_stamp_through_the_page_and_read_back() {
 fn set_xmax_refuses_an_out_of_range_slot() {
     let mut buf = [0u8; PAGE_SIZE];
     let mut page = PageMut::init(&mut buf);
-    page.set_xmax(99, VW::committed(Hlc(1)));
+    let _ = page.set_xmax(99, VW::committed(Hlc(1)));
 }
 
 /// A never-written page says so, by name.
@@ -219,5 +221,179 @@ fn fresh_pages_are_uninitialized() {
     assert!(matches!(
         PageView::parse(&buf),
         Err(PageError::Uninitialized)
+    ));
+}
+
+/// The D1 slot-state machine at the format level (P01): markers live in
+/// the slot array's high bits, parse accepts them (with the redirect
+/// target validated live and in range), `slots()` reports the states,
+/// `cell()` refuses each marker by name, `iter()` stays live-only, and
+/// the slot-taking mutators refuse markers instead of reading a marker
+/// word as an offset (which would point past the page).
+#[test]
+fn slot_states_parse_report_and_refuse_p01() {
+    let mut buf = [0u8; PAGE_SIZE];
+    let mut page = PageMut::init(&mut buf);
+    for i in 0..3u64 {
+        page.append_cell(VW::uncommitted(TxnId(100 + i)), &[b'r'; 4][..])
+            .expect("fits");
+    }
+    // Mark the states by hand: slot 1 Dead, slot 2 a redirect at slot 0.
+    // The bytes are the D1 encoding, pinned here as raw slot words.
+    let slot_word = |i: usize| SLOTS_BASE + 2 * i;
+    buf[slot_word(1)..slot_word(1) + 2].copy_from_slice(&SLOT_DEAD.to_le_bytes());
+    buf[slot_word(2)..slot_word(2) + 2]
+        .copy_from_slice(&SLOT_REDIRECT.to_le_bytes());
+
+    // Parse accepts markers; the states read back exactly as written.
+    let view = PageView::parse(&buf).expect("markers parse");
+    let states: Vec<(u16, SlotState)> = view.slots().collect();
+    assert_eq!(
+        states,
+        vec![
+            (0, SlotState::Live(states[0].1.encode())),
+            (1, SlotState::Dead),
+            (2, SlotState::Redirect(0)),
+        ]
+    );
+    assert!(states[0].1.encode() < SLOT_REDIRECT, "slot 0 stays a live offset");
+
+    // The live cell reads through; each marker refuses by name — never a
+    // marker word reinterpreted as an offset.
+    assert_eq!(view.cell(0).expect("live").payload, &[b'r'; 4][..]);
+    assert!(
+        matches!(
+            view.cell(1),
+            Err(PageError::SlotNotLive { slot: 1, state: SlotState::Dead })
+        ),
+        "Dead refuses by name"
+    );
+    assert!(
+        matches!(
+            view.cell(2),
+            Err(PageError::SlotNotLive {
+                slot: 2,
+                state: SlotState::Redirect(0)
+            })
+        ),
+        "Redirect refuses by name, target named"
+    );
+
+    // iter() stays live-only: exactly slot 0's cell.
+    let live: Vec<_> = view.iter().collect();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].payload, &[b'r'; 4][..]);
+
+    // The mutators refuse markers too (a marker misread as an offset would
+    // be a wild write at ~0xC000 past the header).
+    let mut page = PageMut::wrap(&mut buf).expect("wraps");
+    assert!(matches!(
+        page.set_xmax(1, VW::committed(Hlc(1))),
+        Err(PageError::SlotNotLive { slot: 1, state: SlotState::Dead })
+    ));
+    assert!(matches!(
+        page.set_next(2, NextWord::NONE),
+        Err(PageError::SlotNotLive {
+            slot: 2,
+            state: SlotState::Redirect(0)
+        })
+    ));
+}
+
+/// Parse's redirect-target validation (P01's structural half): a redirect
+/// at an out-of-range target, at a marker, or an illegal marker encoding
+/// each refuse the whole image. A redirect at a Dead slot is as malformed
+/// as one at a nonexistent slot — both would send reads at no storage.
+#[test]
+fn parse_refuses_broken_markers_p01() {
+    let build = |slot1: u16, slot2: u16| {
+        let mut buf = [0u8; PAGE_SIZE];
+        let mut page = PageMut::init(&mut buf);
+        for _ in 0..2 {
+            page.append_cell(VW::uncommitted(TxnId(1)), b"row").expect("fits");
+        }
+        buf[SLOTS_BASE..SLOTS_BASE + 2].copy_from_slice(&slot1.to_le_bytes());
+        buf[SLOTS_BASE + 2..SLOTS_BASE + 4].copy_from_slice(&slot2.to_le_bytes());
+        buf
+    };
+    // Redirect target out of range (slot_count is 2).
+    let buf = build(SLOT_DEAD, SLOT_REDIRECT | 9);
+    assert!(matches!(
+        PageView::parse(&buf),
+        Err(PageError::Malformed("redirect target out of range"))
+    ));
+    // Redirect target is itself a marker (redirect-to-redirect, and
+    // redirect-to-Dead — same refusal, same reason).
+    let buf = build(SLOT_DEAD, SLOT_REDIRECT | 1);
+    assert!(matches!(
+        PageView::parse(&buf),
+        Err(PageError::Malformed("redirect target is not a live cell"))
+    ));
+    let buf = build(SLOT_UNUSED, SLOT_REDIRECT);
+    assert!(matches!(
+        PageView::parse(&buf),
+        Err(PageError::Malformed("redirect target is not a live cell"))
+    ));
+    // Illegal encodings: stray low bits in a marker word lose their bits
+    // to a refusal, never to a silently reinterpreted state.
+    for bad in [0xC001u16, 0xD000, 0xE001, 0xFFFF] {
+        let buf = build(bad, SLOT_REDIRECT);
+        assert!(
+            PageView::parse(&buf).is_err(),
+            "slot word {bad:#06x} is not a legal offset or marker"
+        );
+    }
+}
+
+/// Slot reuse without growth (P04): `append_into` fills an `Unused` slot,
+/// keeps `slot_count` and the slot's index, carves the cell from the tail
+/// region — and refuses a Live slot (a live row must never be silently
+/// aliased onto) and an out-of-range slot by name.
+#[test]
+fn append_into_reuses_only_unused_slots_p04() {
+    let mut buf = [0u8; PAGE_SIZE];
+    let mut page = PageMut::init(&mut buf);
+    let a = page.append_cell(VW::uncommitted(TxnId(1)), b"first").expect("fits");
+    let b = page.append_cell(VW::uncommitted(TxnId(2)), b"second").expect("fits");
+    let slot_count = page.view().expect("views").slot_count();
+
+    // Retire slot `a` (the vacuum-released state) and reuse it.
+    buf[SLOTS_BASE + 2 * a as usize..SLOTS_BASE + 2 * a as usize + 2]
+        .copy_from_slice(&SLOT_UNUSED.to_le_bytes());
+    let mut page = PageMut::wrap(&mut buf).expect("wraps");
+    let free_before = page.free_bytes();
+    page.append_into(a, VW::uncommitted(TxnId(9)), b"reused").expect("fits");
+
+    // No growth: same slot count, same indices; the cell reads back from
+    // the tail region; free space shrank by exactly the cell's bytes.
+    let view = page.view().expect("views");
+    assert_eq!(view.slot_count(), slot_count);
+    assert!(
+        matches!(view.slot_state(a as usize), Ok(SlotState::Live(_))),
+        "reused slot is live again"
+    );
+    let c = view.cell(a as usize).expect("cell");
+    assert_eq!(c.xmin, VW::uncommitted(TxnId(9)));
+    assert_eq!(c.payload, b"reused");
+    assert_eq!(view.cell(b as usize).expect("cell").payload, b"second");
+    assert_eq!(free_before - page.free_bytes(), cascade_page::CELL_FIXED + 6);
+
+    // A live slot refuses reuse, by name.
+    assert!(matches!(
+        page.append_into(b, VW::uncommitted(TxnId(3)), b"x"),
+        Err(PageError::SlotNotFree { slot, state: SlotState::Live(_) }) if slot == b
+    ));
+    // A marker slot refuses reuse (only vacuum may take Dead → Unused).
+    buf[SLOTS_BASE + 2 * b as usize..SLOTS_BASE + 2 * b as usize + 2]
+        .copy_from_slice(&SLOT_DEAD.to_le_bytes());
+    let mut page = PageMut::wrap(&mut buf).expect("wraps");
+    assert!(matches!(
+        page.append_into(b, VW::uncommitted(TxnId(3)), b"x"),
+        Err(PageError::SlotNotFree { slot, state: SlotState::Dead }) if slot == b
+    ));
+    // An out-of-range slot refuses as data (diagnosable, not a panic).
+    assert!(matches!(
+        page.append_into(99, VW::uncommitted(TxnId(3)), b"x"),
+        Err(PageError::Malformed("slot index out of range"))
     ));
 }

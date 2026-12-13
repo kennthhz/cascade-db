@@ -236,6 +236,20 @@ impl RedoPlan for HeapInsertRedo {
                         "a reserved record family (bulk load, unlogged marker) has no page apply yet",
                     ))
                 }
+                // The heap DML family (types 10-14): routing by name and
+                // the chain landing with the heap-dml ingest slice (design
+                // Tasks 5). Like the reserved families, treating these as
+                // inert would let the manifest advance past a page change
+                // that was never applied.
+                WalRecord::HeapInsertV2 { .. }
+                | WalRecord::HeapStampDeleter { .. }
+                | WalRecord::HeapRelink { .. }
+                | WalRecord::HeapPrune { .. }
+                | WalRecord::HeapSlotFree { .. } => {
+                    return Err(StoreError::Unsupported(
+                        "heap DML (types 10-14) has no page routing yet",
+                    ))
+                }
             };
             // The ATOMIC cursor (see `PageSet::routing_cursor`): open
             // page, base, pending fill lengths — one read, so a flush's

@@ -51,7 +51,9 @@ has no undo; undo chains are IOT, §11). Fresh cells stamp `xmax`/`next` zero.
 3. **Endianness fixed** at format-definition time. Little-endian (matches x86_64, ARM64). Golden byte-literal tests in `src/lib.rs` pin every header and cell byte.
 4. **No pointers into the page from outside.** Access methods reconstruct row references from `(PageId, SlotId)`, never raw addresses. `CellRef::payload` borrows the page image only.
 5. **Format is versioned.** Header carries a format version (`FORMAT_VERSION = 1`); `parse` refuses other versions and `is_initialized` (nonzero version bytes) distinguishes a never-written page — a normal empty page, not corruption.
-6. **Validation is total at the boundary.** `PageView::parse` checks the header AND every cell (slot in cell region, cell length sane, no tail overrun); a corrupt image is refused once at parse, never mid-scan. `PageMut::wrap` validates through the same read path — the mutation path cannot bypass the rules.
+6. **Validation is total at the boundary.** `PageView::parse` checks the header AND every slot (D1: a live offset in the cell region with sane length; a redirect whose target is in range and live; exact marker words — stray low bits refuse; an impossible encoding refuses), never re-derived mid-scan. `PageMut::wrap` validates through the same read path — the mutation path cannot bypass the rules.
+7. **Every slot-taking path is marker-aware (D1).** `cell`, `slot_state`, `set_xmax`, `set_next`, `append_into`, and the redo primitives branch on the slot's state first: a marker refuses with a named error (`SlotNotLive` / `SlotNotFree`), never a marker word misread as an offset (which points past the page — a bare bounds panic is an accident, not a contract). `iter()` stays live-only (scan semantics); `slots()` exposes every state for maintenance and prune planning. `append_cell` is untouched (its goldens pin the fresh-append path).
+8. **Slot-encoding changes are a major bump from the first persisted deployment.** The D1 amendment (Live/Redirect/Dead/Unused in the u16 slot value's high bits) landed while the heap format was still major 0 — no marker-bearing page had ever been persisted, so v1 was amended in place with no migration (M6-era marker-free pages parse byte-identically; the old goldens pass unchanged). From 1.0 on: reinterpreting any existing bit is a major bump (storage-page-mutation-design L1).
 
 ## Out of Scope
 
@@ -78,9 +80,13 @@ goldens moved exactly one byte per cell (the creator word's tag MSB).
 `src/lib.rs`: constants (`FORMAT_VERSION`, `PAGE_KIND_HEAP`, `HEADER_LEN = 32`,
 `SLOTS_BASE = 32`, `CELL_FIXED = 26`, compile-time format locks),
 `PageError` (Uninitialized / WrongVersion / WrongKind / CellTooLarge / Full /
-Malformed), `is_initialized`, `PageView` (parse / cell / iter / free_bytes /
-page_lsn), `PageMut` (init / wrap / append_cell / set_page_lsn / free_bytes /
-view), and the standalone-cell half of the format since T1.3: `encode_cell`
+SlotNotLive / SlotNotFree / Malformed), `is_initialized`, `PageView` (parse /
+cell / iter / slot_state / slots / free_bytes / page_lsn), `PageMut` (init /
+wrap / append_cell / append_into / set_xmax / set_next / set_page_lsn /
+free_bytes / view), the slot-state surface since the heap-dml slice:
+`SLOT_REDIRECT` / `SLOT_DEAD` / `SLOT_UNUSED` + `SlotState` (Live(offset) /
+Redirect(target) / Dead / Unused, `from_raw`/`encode`/`is_live`), and the
+standalone-cell half of the format since T1.3: `encode_cell`
 / `parse_cell` — byte-identical to what `append_cell` lays down (pinned by
 test); every WAL producer stamps cells through them (the HEAP_INSERT
 "verbatim" seam, WP1 F3), never by hand. Append-only pages — no
