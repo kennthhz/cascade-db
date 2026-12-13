@@ -341,6 +341,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         // response went out (§10.2 step 2c); the guard balances the
         // increment on EVERY exit, unwinding included.
         let _inflight = InFlightGuard::enter(self.inflight.clone());
+        // §10.2 2b's race window: the flag may have flipped between the
+        // check above and this increment. Re-check with the statement
+        // counted — the drain wait can then never declare victory over a
+        // statement it never saw, and the slipped statement is refused,
+        // not executed.
+        if rt.is_draining() {
+            let _ = self
+                .conn
+                .send_fatal_and_close(&ErrorFields::fatal(
+                    sqlstate::ADMIN_SHUTDOWN,
+                    "terminating connection: the server is shutting down",
+                ))
+                .await;
+            return true;
+        }
         self.state.ctx.deadline_ms = self
             .cfg
             .statement_timeout
@@ -618,12 +633,14 @@ mod tests {
             let cfg = SessionConfig::default();
             let mut wire_in = Vec::new();
             // Simple: empty query, then BEGIN; CREATE DATABASE (25001 inside txn);
-            // SELECT (25P02 in FailedTxn); ROLLBACK; then extended
-            // Parse+Bind+Describe+Execute, Close-nonexistent, Flush, Sync, Terminate
+            // SELECT (25P02 in FailedTxn); DISCARD ALL (25001 in txn, PG-faithful);
+            // ROLLBACK; then extended Parse+Bind+Describe+Execute,
+            // Close-nonexistent, Flush, Sync, Terminate
             wire_in.extend(msg_frame(b'Q', b"   \0"));
             wire_in.extend(msg_frame(b'Q', b"BEGIN\0"));
             wire_in.extend(msg_frame(b'Q', b"CREATE DATABASE x\0")); // 25001 inside txn -> FailedTxn
             wire_in.extend(msg_frame(b'Q', b"SELECT 1\0")); // 25P02 in FailedTxn
+            wire_in.extend(msg_frame(b'Q', b"DISCARD ALL\0")); // 25001 in txn
             wire_in.extend(msg_frame(b'Q', b"ROLLBACK\0"));
             wire_in.extend(msg_frame(b'P', b"s1\0SELECT 1\0\x00\x00"));
             wire_in.extend(msg_frame(b'B', b"p1\0s1\0\x00\x00\x00\x00\x00\x00"));

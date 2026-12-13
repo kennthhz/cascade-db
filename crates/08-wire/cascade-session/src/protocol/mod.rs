@@ -148,12 +148,20 @@ pub fn apply_txn_outcome<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Handles session-level commands (`DISCARD ALL`, `RESET ALL`, `DEALLOCATE ALL`) if matched.
+/// PG-faithful: `DISCARD ALL` cannot run inside a transaction block (`25001`).
 pub fn try_handle_session_reset<S: AsyncRead + AsyncWrite + Unpin>(
     conn: &mut PgConnection<S>,
     state: &mut SessionState,
     sql: &str,
 ) -> Result<bool, WireError> {
     let trimmed = sql.trim().trim_end_matches(';').trim().to_ascii_uppercase();
+    if trimmed == "DISCARD ALL" && state.txn_status != TxnStatus::Idle {
+        conn.queue(&BackendMsg::ErrorResponse(ErrorFields::error(
+            "25001",
+            "DISCARD ALL cannot run inside a transaction block",
+        )))?;
+        return Ok(true);
+    }
     match trimmed.as_str() {
         "DISCARD ALL" => {
             let diffs = state.discard_all();

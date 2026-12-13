@@ -1528,21 +1528,36 @@ fn spawn_workers(
                 // page store to read back from, so the seed *is* the
                 // recovered state.
                 table.seed(&task_seed);
+                // Panic-safe bookkeeping, defined once per worker: the
+                // admission decreter. The GUARD is created per handoff in
+                // the loop body (BEFORE the gate — a 57P03 refusal must
+                // release the admission the router counted) and moved into
+                // the session task, so it lives exactly as long as the
+                // session: a gate refusal, an auth timeout/FATAL, a clean
+                // exit, a reaper kill, or an unwind all release the
+                // admission exactly once.
+                struct ConnDec(Arc<crate::stats::WorkerCounters>);
+                impl Drop for ConnDec {
+                    fn drop(&mut self) {
+                        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
                 while let Some(handoff) = handoffs.recv().await {
+                    let conn_dec = ConnDec(Arc::clone(&task_counter));
                     // FR-6's gate (§10.1 step 7 → 9): no session starts
                     // from an absent catalog. Before this reactor's
                     // boot publication lands, the refusal answers PG
                     // 57P03 on the wire and closes the fd — the
-                    // handoff's ownership ends right here.
+                    // handoff's ownership ends right here, and `conn_dec`
+                    // dropping on this arm releases the admission.
                     let io = unsafe { glommio::net::TcpStream::from_raw_fd(handoff.fd) };
                     let io = match crate::tierc::gate_handoff_io(io, &task_catalog).await {
                         Ok(io) => io,
                         Err(()) => continue,
                     };
                     // Step 2b: adopt the handoff (parsed startup + pipelined
-                    // leftover bytes), register the cancel key, run
-                    // AUTHENTICATION on this ring, then the session loop
-                    // over the DebugEngine.
+                    // leftover bytes); AUTHENTICATION and the cancel-key
+                    // registration run inside the session task below.
                     let payload = cascade_session::HandoffPayload {
                         io,
                         peer: handoff.peer,
@@ -1553,9 +1568,6 @@ fn spawn_workers(
                         db_id: handoff.database_id,
                         read_only: handoff.read_only,
                     };
-                    let mut rng = crate::wire_adapter::OsWireRng;
-                    let (cancel_key, cancelled, _cancel_guard) = task_cancel
-                        .register(cascade_session::CoreId(core as u16), payload.startup.version, &mut rng);
                     let counter = task_counter.clone();
                     let tenants = task_tenants.clone();
                     let table = Rc::clone(&table);
@@ -1568,6 +1580,7 @@ fn spawn_workers(
                     let creds = task_creds.clone();
                     let draining = Arc::clone(&task_draining);
                     let inflight_gauge = Arc::clone(&inflight);
+                    let cancel_for_session = Arc::clone(&task_cancel);
                     let reap_registry = task_reap_registry.as_ref().map(Rc::clone);
                     let tierc = crate::debug_engine::Tierc {
                         write: tierc_write.clone(),
@@ -1575,19 +1588,10 @@ fn spawn_workers(
                         catalog: Arc::clone(&task_catalog),
                     };
                     glommio::spawn_local(async move {
-                        // The admission gauge counts from the ROUTER's
-                        // increment; THIS guard is the only decreter and
-                        // lives for the session's whole life inside its
-                        // task — a gate refusal, an auth FATAL, a clean
-                        // exit, a reaper kill, or an unwind all release
-                        // the admission exactly once.
-                        struct ConnDec(Arc<crate::stats::WorkerCounters>);
-                        impl Drop for ConnDec {
-                            fn drop(&mut self) {
-                                self.0.connections.fetch_sub(1, Ordering::Relaxed);
-                            }
-                        }
-                        let _conn_dec = ConnDec(Arc::clone(&counter));
+                        // Adopt the admission guard: it now lives for the
+                        // session's whole life inside this task (see the
+                        // definition above the loop).
+                        let _conn_dec = conn_dec;
                         // The reaper entry lives for the session's whole
                         // life; unregistered on every exit, unwind included.
                         struct ReapUnreg(Rc<crate::reaper::ReapRegistry>, crate::reaper::ConnId);
@@ -1602,10 +1606,31 @@ fn spawn_workers(
                                 let id = r.register();
                                 ReapUnreg(Rc::clone(r), id)
                             });
+                        // The cancel key is registered HERE — inside the
+                        // session task — so its guard unregisters the slot
+                        // exactly when the session ends (an earlier draft
+                        // registered in the loop body; the guard dropped at
+                        // iteration end and every CancelRequest after the
+                        // first session found no slot).
+                        let mut rng = crate::wire_adapter::OsWireRng;
+                        let (cancel_key, cancelled, _cancel_guard) =
+                            cancel_for_session.register(
+                                cascade_session::CoreId(core as u16),
+                                payload.startup.version,
+                                &mut rng,
+                            );
                         let session_cfg = cascade_session::SessionConfig::default();
                         let conn_total =
                             counter.connections.load(Ordering::Relaxed).min(u32::MAX as u64) as u32;
-                        let session = match cascade_session::Session::authenticate_and_start(
+                        // FR-2.3: authentication is bounded in TIME. The
+                        // old architecture enforced this on the
+                        // housekeeper; the worker-side exchange races the
+                        // configured budget — a client stalling mid-SASL
+                        // is cut (silently: the peer stalled this hard,
+                        // writing to it could block) instead of parking
+                        // this task forever, and the race's loser is
+                        // dropped, which closes the connection.
+                        let mut auth = std::pin::pin!(cascade_session::Session::authenticate_and_start(
                             payload,
                             session_cfg.clone(),
                             Arc::clone(&inflight_gauge),
@@ -1613,16 +1638,35 @@ fn spawn_workers(
                             cancel_key,
                             &mut rng,
                             conn_total,
-                        )
-                        .await
-                        {
-                            Ok(Some(s)) => s,
+                        ));
+                        let mut budget = std::pin::pin!(glommio::timer::sleep(
+                            session_cfg.authentication_timeout
+                        ));
+                        let authed = std::future::poll_fn(|cx| {
+                            use std::future::Future;
+                            if let std::task::Poll::Ready(v) = auth.as_mut().poll(cx) {
+                                return std::task::Poll::Ready(Ok(v));
+                            }
+                            if let std::task::Poll::Ready(()) = budget.as_mut().poll(cx) {
+                                return std::task::Poll::Ready(Err(()));
+                            }
+                            std::task::Poll::Pending
+                        })
+                        .await;
+                        let session = match authed {
+                            Ok(Ok(Some(s))) => s,
                             // Refused (unknown user 28P01, reserved-band
                             // 53300) — the FATAL is out, the guard drops
                             // the admission.
-                            Ok(None) => return,
-                            // Wire failure mid-auth: close.
-                            Err(_) => return,
+                            // Refused (unknown user 28P01, reserved-band
+                            // 53300) — the FATAL is out, the guard drops
+                            // the admission.
+                            Ok(Ok(None)) | Ok(Err(_)) => return,
+                            // The budget blew: the auth future (owning the
+                            // connection) drops here and closes silently —
+                            // writing to a peer stalled this hard could
+                            // itself block (the old H1 rule).
+                            Err(()) => return,
                         };
                         let mut session = session;
                         let mut engine = crate::debug_engine::DebugEngine::new(

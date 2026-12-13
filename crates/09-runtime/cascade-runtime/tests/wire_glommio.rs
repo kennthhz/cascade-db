@@ -193,3 +193,115 @@ fn trust_mode_full_stack_serves_extended_protocol() {
     // Grace: the shutdown drain joins the rings before the test ends.
     std::thread::sleep(Duration::from_millis(20));
 }
+
+/// FR-6.1 end to end over the real wiring: a `CancelRequest` arriving on its
+/// own socket is classified by the acceptor, dispatched through the registry
+/// (constant-time secret check), and the owning session closes. This is the
+/// discriminator for the cancel-guard lifetime: a guard dropped at handoff
+/// iteration end unregisters the slot and the dispatch lands `Invalid` — the
+/// session would stay up and the final EOF would never come.
+#[test]
+fn cancel_request_closes_the_owning_session() {
+    if !require_psql() {
+        return;
+    }
+    let mut allowed = pin::current_affinity();
+    assert!(allowed.len() >= 3, "needs at least 3 CPUs");
+    allowed.truncate(3);
+
+    let topo = SyntheticTopology::new(allowed.iter().copied());
+    let cfg = base_cfg(&allowed);
+    let listener = AcceptLoop::bind("127.0.0.1", 0).expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    cascade_runtime::testutil::arm_suite_watchdog();
+    let rt = Runtime::boot_routed(&cfg, &topo, Some(listener), AuthConfig::default(), None)
+        .expect("boot routed");
+
+    // Session #1 over a RAW socket so we can capture its BackendKeyData.
+    let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut startup = Vec::new();
+    let params = b"user\0u1\0database\0dev\0\0";
+    startup.extend_from_slice(&((params.len() + 8) as u32).to_be_bytes());
+    startup.extend_from_slice(&196_608_u32.to_be_bytes());
+    startup.extend_from_slice(params);
+    std::io::Write::write_all(&mut sock, &startup).unwrap();
+
+    let read_msg = |sock: &mut std::net::TcpStream| -> (u8, Vec<u8>) {
+        use std::io::Read;
+        let mut header = [0u8; 5];
+        Read::read_exact(sock, &mut header).expect("header");
+        let len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        Read::read_exact(sock, &mut body).expect("body");
+        (header[0], body)
+    };
+    let mut cancel_key: Option<(i32, i32)> = None;
+    loop {
+        let (tag, body) = read_msg(&mut sock);
+        if tag == b'K' {
+            // BackendKeyData: pid + secret, 4 bytes each (protocol 3.0).
+            let pid = i32::from_be_bytes(body[0..4].try_into().unwrap());
+            let secret = i32::from_be_bytes(body[4..8].try_into().unwrap());
+            cancel_key = Some((pid, secret));
+        }
+        if tag == b'Z' {
+            break;
+        }
+    }
+    let (pid, secret) = cancel_key.expect("BackendKeyData carries the cancel key");
+
+    // CancelRequest on its own connection (protocol 3.0: 16-byte packet).
+    let mut cancel_sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&16_i32.to_be_bytes());
+    pkt.extend_from_slice(&80_877_102_u32.to_be_bytes());
+    pkt.extend_from_slice(&pid.to_be_bytes());
+    pkt.extend_from_slice(&secret.to_be_bytes());
+    std::io::Write::write_all(&mut cancel_sock, &pkt).unwrap();
+    drop(cancel_sock); // the cancel connection closes; the reply is silence
+
+    // The owning session must close: the next query gets its answer
+    // (the flag may land after the bytes were already read) and then EOF —
+    // or EOF directly. Either way the connection ENDS within the deadline.
+    // A read TIMEOUT is NOT a close — the socket's read timeout is the
+    // poll cadence (1 s), and only EOF or a reset ends the loop; the
+    // deadline is what makes a never-closing session fail this test.
+    sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let q = [b'Q', 0, 0, 0, 13, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1', 0];
+    let _ = std::io::Write::write_all(&mut sock, &q);
+    let mut buf = [0u8; 512];
+    let mut total = 0usize;
+    let start = std::time::Instant::now();
+    let closed = loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "the cancelled session never closed"
+        );
+        match std::io::Read::read(&mut sock, &mut buf[total..]) {
+            Ok(0) => break true, // EOF: the session closed
+            Ok(n) => total += n,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue; // poll cadence, not a close
+            }
+            Err(_) => break true, // reset: also a close
+        }
+    };
+    assert!(closed, "the cancelled session must close");
+    assert!(total > 0, "the query's answer must have been served first");
+    drop(sock);
+
+    // The admission is released: the worker's gauge returns to zero.
+    let start = std::time::Instant::now();
+    while rt.workers().iter().any(|w| w.active_connections() > 0) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the cancelled session's admission was never released"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rt.shutdown();
+}
