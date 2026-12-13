@@ -7,9 +7,9 @@
 //! back through the page.
 
 use cascade_page::{
-    SLOTS_BASE, SLOT_DEAD, SLOT_REDIRECT, SLOT_UNUSED, SlotState,
+    PrunePlan, NEXT_XMAX_LOCK_ONLY, SLOTS_BASE, SLOT_DEAD, SLOT_REDIRECT, SLOT_UNUSED, SlotState,
     encode_cell, is_initialized, parse_cell, NextWord, PageError, PageMut, PageView, CELL_FIXED,
-    NEXT_HAS_NEXT, NEXT_HAS_TOAST,
+    NEXT_HAS_NEXT, NEXT_HAS_TOAST, NEXT_HEAP_ONLY,
 };
 use cascade_types::{Hlc, PAGE_SIZE, VersionWord as VW, TxnId};
 
@@ -517,3 +517,360 @@ fn append_into_never_writes_inside_the_slot_array() {
     ));
 }
 
+// ---- Task 3: PrunePlan + apply_prune (P02/P03/P05/P06/P07) ----
+
+/// The D3 worked example, byte for byte (P02): the HOT chain v1→v2→v3 of
+/// row 7 plus the long-dead row 9; the plan `free: [1, 3], redirects:
+/// [(0, 2)]`; the after-page's slot words, free_offset, zeroed gap, and
+/// the surviving cell's verbatim bytes all pinned.
+#[test]
+fn the_worked_example_prunes_byte_for_byte_p02() {
+    let mut buf = [0u8; PAGE_SIZE];
+    let mut page = PageMut::init(&mut buf);
+    let v1 = page.append_cell(VW::committed(Hlc(1)), b"v1").expect("fits");
+    let v2 = page.append_cell(VW::committed(Hlc(2)), b"v2").expect("fits");
+    let v3 = page.append_cell(VW::committed(Hlc(3)), b"v3").expect("fits");
+    let r9 = page.append_cell(VW::committed(Hlc(9)), b"r9").expect("fits");
+    assert_eq!((v1, v2, v3, r9), (0, 1, 2, 3));
+    // The chain words: v1→v2→v3 (heap-only links), v3 the heap-only tip,
+    // row 9 a chain-end.
+    page.set_next(v1, NextWord::chain(7, v2, NEXT_HEAP_ONLY)).expect("live");
+    page.set_next(v2, NextWord::chain(7, v3, NEXT_HEAP_ONLY)).expect("live");
+    page.set_next(v3, NextWord::from_raw((NEXT_HEAP_ONLY as u64) << 48))
+        .expect("live");
+    let (pre, v3_bytes) = {
+        // Cells grow DOWN: v3 (slot 2, third append) lives at
+        // [PAGE_SIZE-84, PAGE_SIZE-56).
+        (buf, buf[PAGE_SIZE - 3 * 28..PAGE_SIZE - 2 * 28].to_vec())
+    };
+
+    let plan = PrunePlan {
+        free: vec![1, 3],
+        redirects: vec![(0, 2)],
+        relink: vec![],
+    };
+    let mut page = PageMut::wrap(&mut buf).expect("rewraps");
+    page.apply_prune(&plan).expect("the example plan applies");
+
+    // Slot words: root → Redirect(2); removed → Dead; survivor rewritten
+    // to its new offset; slot_count unchanged.
+    let view = PageView::parse(&buf).expect("the after-page parses");
+    let states: Vec<(u16, SlotState)> = view.slots().collect();
+    assert_eq!(states.len(), 4);
+    assert_eq!(states[0], (0, SlotState::Redirect(2)));
+    assert_eq!(states[1], (1, SlotState::Dead));
+    assert_eq!(states[2], (2, SlotState::Live((PAGE_SIZE - 28) as u16)));
+    assert_eq!(states[3], (3, SlotState::Dead));
+    assert_eq!(view.slot_count(), 4, "slot_count never shrinks");
+    // The survivor's cell bytes verbatim at the deepest spot.
+    assert_eq!(&buf[PAGE_SIZE - 28..PAGE_SIZE], &v3_bytes[..]);
+    // free_offset reset exactly; the gap — old slack and abandoned
+    // cells — zeroed.
+    let free_offset = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+    assert_eq!(free_offset, PAGE_SIZE - 28);
+    assert!(buf[SLOTS_BASE + 8..free_offset].iter().all(|&b| b == 0));
+    // The pre-page really did differ (the test moved a cell).
+    assert_ne!(&pre[PAGE_SIZE - 28..PAGE_SIZE], &buf[PAGE_SIZE - 28..PAGE_SIZE]);
+}
+
+/// P03 — validate-then-apply: every malformed plan refuses with the
+/// image byte-identical. (The survivors-over-region case is not
+/// constructible from a parse-legal image — parse bounds each cell into
+/// the region — so the check is replay-side insurance, untested here.)
+#[test]
+fn malformed_plans_refuse_atomically_p03() {
+    // The base page: row A's chain root (0) → v (1), plus a standalone
+    // dead tuple (2) and an Unused slot (3, for the double-free case).
+    let build = || {
+        let mut buf = [0u8; PAGE_SIZE];
+        let mut page = PageMut::init(&mut buf);
+        let root = page.append_cell(VW::committed(Hlc(1)), b"root").expect("fits");
+        let v = page.append_cell(VW::committed(Hlc(2)), b"ver").expect("fits");
+        let _dead = page.append_cell(VW::committed(Hlc(3)), b"ded").expect("fits");
+        let _spare = page.append_cell(VW::committed(Hlc(4)), b"spa").expect("fits");
+        page.set_next(root, NextWord::chain(7, v, NEXT_HEAP_ONLY)).expect("live");
+        page.set_next(v, NextWord::from_raw((NEXT_HEAP_ONLY as u64) << 48))
+            .expect("live");
+        buf[SLOTS_BASE + 2 * 3..SLOTS_BASE + 2 * 3 + 2]
+            .copy_from_slice(&SLOT_UNUSED.to_le_bytes());
+        buf
+    };
+    let refuses = |plan: &PrunePlan, why: &str| {
+        let mut buf = build();
+        let snapshot = buf;
+        let mut page = PageMut::wrap(&mut buf).expect("wraps");
+        page.apply_prune(plan)
+            .expect_err(&format!("plan must refuse: {why}"));
+        assert_eq!(buf, snapshot, "{why}: the refusal leaves the image untouched");
+        assert!(PageView::parse(&buf).is_ok(), "{why}: the page still parses");
+    };
+    // From-states.
+    {
+        let mut buf = build();
+        buf[SLOTS_BASE + 2 * 2..SLOTS_BASE + 2 * 2 + 2]
+            .copy_from_slice(&SLOT_DEAD.to_le_bytes());
+        let mut page = PageMut::wrap(&mut buf).expect("wraps");
+        assert!(
+            page.apply_prune(&PrunePlan { free: vec![2], redirects: vec![], relink: vec![] })
+                .is_err(),
+            "free of a Dead slot refuses"
+        );
+    }
+    refuses(
+        &PrunePlan { free: vec![3], redirects: vec![], relink: vec![] },
+        "free of an Unused slot",
+    );
+    refuses(
+        &PrunePlan { free: vec![], redirects: vec![(0, 9)], relink: vec![] },
+        "redirect target out of range",
+    );
+    refuses(
+        &PrunePlan { free: vec![], redirects: vec![(0, 3)], relink: vec![] },
+        "redirect target Unused",
+    );
+    refuses(
+        &PrunePlan { free: vec![], redirects: vec![(0, 0)], relink: vec![] },
+        "self-redirect",
+    );
+    refuses(
+        &PrunePlan { free: vec![], redirects: vec![], relink: vec![(3, NextWord::NONE)] },
+        "relink on a non-live slot",
+    );
+    refuses(
+        &PrunePlan { free: vec![1], redirects: vec![], relink: vec![(1, NextWord::NONE)] },
+        "relink on a freed slot",
+    );
+    refuses(
+        &PrunePlan { free: vec![0, 1], redirects: vec![(0, 1)], relink: vec![] },
+        "slot carries two verdicts",
+    );
+    // Closure, pre-transform reading would also refuse this one — but
+    // for the WRONG reason (0 is not yet a marker here): 0's redirect
+    // would survive pointing at freed 1. Post-transform: same verdict.
+    refuses(
+        &PrunePlan { free: vec![1], redirects: vec![(0, 1)], relink: vec![] },
+        "a surviving redirect points at a freed slot",
+    );
+    // Closure, the retarget form: a target that is itself redirected.
+    refuses(
+        &PrunePlan {
+            free: vec![],
+            redirects: vec![(0, 1), (1, 2)],
+            relink: vec![],
+        },
+        "a redirect target is itself redirected",
+    );
+    // Range.
+    refuses(
+        &PrunePlan { free: vec![99], redirects: vec![], relink: vec![] },
+        "free slot out of range",
+    );
+    refuses(
+        &PrunePlan { free: vec![], redirects: vec![], relink: vec![(99, NextWord::NONE)] },
+        "relink slot out of range",
+    );
+}
+
+/// P05 — the re-prune retarget: the existing marker Redirect(2) moves to
+/// the newer version, the old target's freed slot goes Dead, the new
+/// target's cell survives verbatim.
+#[test]
+fn a_re_prune_retargets_the_marker_p05() {
+    // Post-first-prune shape: slot 0 = Redirect(2); slot 2 = live v3
+    // (heap-only). The update lands v4 on slot 3; v3's next now points
+    // at v4.
+    let mut buf = [0u8; PAGE_SIZE];
+    {
+        let mut page = PageMut::init(&mut buf);
+        for payload in [b"a1", b"a2", b"a3"] {
+            page.append_cell(VW::committed(Hlc(1)), &payload[..]).expect("fits");
+        }
+    }
+    buf[SLOTS_BASE..SLOTS_BASE + 2].copy_from_slice(&(SLOT_REDIRECT | 2u16).to_le_bytes());
+    buf[SLOTS_BASE + 2..SLOTS_BASE + 4].copy_from_slice(&SLOT_DEAD.to_le_bytes());
+    {
+        let mut page = PageMut::wrap(&mut buf).expect("wraps");
+        let v4 = page.append_cell(VW::committed(Hlc(4)), b"v4").expect("fits");
+        assert_eq!(v4, 3);
+        page.set_next(2, NextWord::chain(7, v4, NEXT_HEAP_ONLY)).expect("live");
+    }
+    // v4's bytes (the only survivor), captured before the prune.
+    let v4_bytes = {
+        let view = PageView::parse(&buf).expect("parses");
+        match view.slot_state(3).expect("state") {
+            SlotState::Live(off) => buf[off as usize..off as usize + 28].to_vec(),
+            other => panic!("slot 3 live, got {other:?}"),
+        }
+    };
+    let mut page = PageMut::wrap(&mut buf).expect("wraps");
+    let plan = PrunePlan {
+        free: vec![2],
+        redirects: vec![(0, 3)],
+        relink: vec![],
+    };
+    page.apply_prune(&plan).expect("retarget applies");
+    let view = PageView::parse(&buf).expect("parses");
+    let states: Vec<(u16, SlotState)> = view.slots().collect();
+    assert_eq!(states[0], (0, SlotState::Redirect(3)), "the marker retargets");
+    assert_eq!(states[2], (2, SlotState::Dead), "the old target goes Dead");
+    assert_eq!(states[3], (3, SlotState::Live((PAGE_SIZE - 28) as u16)));
+    // Two survivors: slot 2 (earlier) deepest at PAGE_SIZE-56, slot 3
+    // shallowest at PAGE_SIZE-28 — slot order maps deepest-first.
+    assert_eq!(states[2], (2, SlotState::Dead), "the old target goes Dead");
+    // Slot 2's cell is REMOVED (the middle version freed); slot 3 (v4)
+    // is the only survivor and lands deepest-first at the tail.
+    assert_eq!(&buf[PAGE_SIZE - 28..PAGE_SIZE], &v4_bytes[..], "v4 verbatim");
+    let free_offset = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+    assert_eq!(free_offset, PAGE_SIZE - 28);
+}
+
+/// P06 — the no-verdict prune is a no-op on a packed page: survivors
+/// re-pack in slot order reproduce the append layout byte for byte
+/// (marker-free pages parse identically, and the transform adds no
+/// churn).
+#[test]
+fn an_empty_plan_reproduces_a_packed_page_byte_for_byte_p06() {
+    let mut buf = [0u8; PAGE_SIZE];
+    {
+        let mut page = PageMut::init(&mut buf);
+        for i in 0..5u64 {
+            page.append_cell(VW::committed(Hlc(i)), &[b'x'; 9][..]).expect("fits");
+        }
+    }
+    let snapshot = buf;
+    let mut page = PageMut::wrap(&mut buf).expect("wraps");
+    page.apply_prune(&PrunePlan { free: vec![], redirects: vec![], relink: vec![] })
+        .expect("the empty plan applies");
+    assert_eq!(buf, snapshot, "a packed page survives an empty prune unchanged");
+}
+
+/// P07 — the whole-chain-death prune (review-round-PG F1): a page
+/// carrying Redirect(2) from an earlier prune whose last version has
+/// since died; the plan `free: [0, 2]` demotes the marker and frees the
+/// last version in ONE pass — the post-transform closure passes because
+/// no redirect survives.
+#[test]
+fn the_whole_chain_death_prune_demotes_and_frees_in_one_pass_p07() {
+    let mut buf = [0u8; PAGE_SIZE];
+    {
+        let mut page = PageMut::init(&mut buf);
+        for payload in [b"c1", b"c2", b"c3"] {
+            page.append_cell(VW::committed(Hlc(1)), &payload[..]).expect("fits");
+        }
+        // The earlier prune's output: root Redirect(2), middle Dead, tip
+        // (slot 2) the chain's last version — heap-only.
+        buf[SLOTS_BASE..SLOTS_BASE + 2]
+            .copy_from_slice(&(SLOT_REDIRECT | 2u16).to_le_bytes());
+        buf[SLOTS_BASE + 2..SLOTS_BASE + 4].copy_from_slice(&SLOT_DEAD.to_le_bytes());
+    }
+    // The tip has since died (the delete stamped before the earlier
+    // prune is beside the point here — the plan names it).
+    let mut page = PageMut::wrap(&mut buf).expect("wraps");
+    let plan = PrunePlan { free: vec![0, 2], redirects: vec![], relink: vec![] };
+    page.apply_prune(&plan).expect("the whole-chain-death plan applies");
+    let view = PageView::parse(&buf).expect("parses");
+    let states: Vec<(u16, SlotState)> = view.slots().collect();
+    assert_eq!(states[0], (0, SlotState::Dead), "the marker demotes");
+    assert_eq!(states[2], (2, SlotState::Dead), "the last version frees");
+    let free_offset = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+    assert_eq!(free_offset, PAGE_SIZE, "no survivors: the region resets");
+    assert!(buf[SLOTS_BASE + 6..PAGE_SIZE].iter().all(|&b| b == 0));
+}
+
+/// The redo primitives over raw images (D4): insert-v2's three placement
+/// laws (fresh page init, reuse, beyond-slot_count refusal), the deleter
+/// stamp's clear-then-OR, relink's marker refusal, prune/slot-free
+/// delegation.
+#[test]
+fn redo_primitives_apply_over_raw_images() {
+    // Insert on a never-written page initializes it (D8).
+    let mut img = [0u8; PAGE_SIZE];
+    let cell = encode_cell(VW::uncommitted(TxnId(1)), b"row").expect("fits");
+    cascade_page::redo::apply_heap_insert_v2(&mut img, 0, &cell).expect("applies");
+    let view = PageView::parse(&img).expect("parses");
+    assert_eq!(view.slot_count(), 1);
+
+    // Reuse path and the offset law.
+    let c2 = encode_cell(VW::uncommitted(TxnId(2)), b"two").expect("fits");
+    cascade_page::redo::apply_heap_insert_v2(&mut img, 1, &c2).expect("fresh append");
+    assert!(matches!(
+        cascade_page::redo::apply_heap_insert_v2(&mut img, 5, &c2),
+        Err(PageError::Malformed("insert names a slot beyond slot_count (any fullness)"))
+    ));
+    img[SLOTS_BASE..SLOTS_BASE + 2].copy_from_slice(&SLOT_UNUSED.to_le_bytes());
+    let c3 = encode_cell(VW::uncommitted(TxnId(3)), b"tri").expect("fits");
+    cascade_page::redo::apply_heap_insert_v2(&mut img, 0, &c3).expect("reuse");
+    assert!(matches!(
+        cascade_page::redo::apply_heap_insert_v2(&mut img, 1, &c3),
+        Err(PageError::SlotNotFree { slot: 1, state: SlotState::Live(_) })
+    ));
+    // A corrupt cell refuses before anything is written.
+    let snapshot = img;
+    assert!(cascade_page::redo::apply_heap_insert_v2(&mut img, 2, b"junk").is_err());
+    assert_eq!(img, snapshot);
+
+    // The deleter stamp: lock bits clear-then-OR; clear_next ends the
+    // chain and drops HEAP_ONLY.
+    let mut img = [0u8; PAGE_SIZE];
+    let mut page = PageMut::init(&mut img);
+    page.append_cell(VW::uncommitted(TxnId(1)), b"row").expect("fits");
+    page.set_next(0, NextWord::chain(7, 2, NEXT_HEAP_ONLY | NEXT_HAS_TOAST))
+        .expect("live");
+    cascade_page::redo::apply_stamp_deleter(
+        &mut img,
+        0,
+        VW::committed(Hlc(5)),
+        NEXT_XMAX_LOCK_ONLY,
+        false,
+    )
+    .expect("stamps");
+    let view = PageView::parse(&img).expect("parses");
+    let c = view.cell(0).expect("cell");
+    assert_eq!(c.xmax, VW::committed(Hlc(5)));
+    // Position and the non-lock flags survive; the lock bit is set.
+    assert_eq!(c.next.page_no(), 7);
+    assert_eq!(c.next.slot(), 2);
+    assert!(c.next.flags() & NEXT_XMAX_LOCK_ONLY != 0);
+    assert!(c.next.flags() & NEXT_HAS_NEXT != 0);
+    assert!(c.next.flags() & NEXT_HAS_TOAST != 0);
+    assert!(c.next.flags() & NEXT_HEAP_ONLY != 0);
+    // Flags outside the lock mask refuse, before any write.
+    assert!(matches!(
+        cascade_page::redo::apply_stamp_deleter(&mut img, 0, VW::committed(Hlc(6)), NEXT_HEAP_ONLY, false),
+        Err(PageError::Malformed("deleter stamp's flags carry bits outside the lock-flag mask"))
+    ));
+    // clear_next zeroes the pointer and HEAP_ONLY + HAS_NEXT, keeps the
+    // lock bit and TOAST.
+    cascade_page::redo::apply_stamp_deleter(&mut img, 0, VW::committed(Hlc(6)), 0, true)
+        .expect("stamps");
+    let view = PageView::parse(&img).expect("parses");
+    let c = view.cell(0).expect("cell");
+    assert!(!c.next.has_next());
+    // clear-then-OR with next_flags = 0 also CLEARS the lock bit the
+    // first stamp set — the record's bits are the whole lock state.
+    assert_eq!(c.next, NextWord::from_raw((NEXT_HAS_TOAST as u64) << 48));
+
+    // Relink and slot-free delegate with their refusals.
+    cascade_page::redo::apply_relink(
+        &mut img,
+        0,
+        NextWord::chain(7, 3, NEXT_HEAP_ONLY),
+    )
+    .expect("relinks");
+    assert!(cascade_page::redo::apply_relink(&mut img, 9, NextWord::NONE).is_err());
+    // Slot-free: Dead → Unused; Live and Unused refuse.
+    let mut img = [0u8; PAGE_SIZE];
+    let mut page = PageMut::init(&mut img);
+    page.append_cell(VW::committed(Hlc(1)), b"r").expect("fits");
+    img[SLOTS_BASE..SLOTS_BASE + 2].copy_from_slice(&SLOT_DEAD.to_le_bytes());
+    cascade_page::redo::apply_slot_free(&mut img, 0).expect("frees");
+    let view = PageView::parse(&img).expect("parses");
+    assert!(matches!(view.slot_state(0), Ok(SlotState::Unused)));
+    assert!(
+        matches!(
+            cascade_page::redo::apply_slot_free(&mut img, 0),
+            Err(PageError::SlotNotFree { state: SlotState::Unused, .. })
+        ),
+        "double free refuses"
+    );
+}

@@ -668,6 +668,409 @@ impl<'a> PageMut<'a> {
     pub fn view(&self) -> Result<PageView<'_>, PageError> {
         PageView::parse(self.buf)
     }
+
+    /// The prune transform (page design D2/D3), validate-then-apply: the
+    /// whole plan is checked against the image first and refused with the
+    /// image untouched on any failure — then markers, relinks, and the
+    /// tail compaction land as one pass. `page_lsn` is NOT touched (D4:
+    /// idempotence-by-LSN is the caller's check).
+    ///
+    /// The validation list (PG18 comparison, findings 1/3/4/6):
+    /// * every slot in range; every verdict's FROM-state legal — `free`
+    ///   names a Live slot or a Redirect marker (the whole-chain-death
+    ///   demotion), a redirect's source is Live or Redirect (retarget)
+    ///   with target ≠ source, a relink names a surviving Live cell;
+    /// * redirect targets are Live and in range — page-structural. PG's
+    ///   tuple-level `HeapTupleHeaderIsHeapOnly` assert has no
+    ///   page-structural equivalent here: cascade's HEAP_ONLY is a
+    ///   LINK-level law ("HEAP_ONLY iff the link stays on the page",
+    ///   heap design law 1) carried on the predecessor's next word, and
+    ///   the link into a retarget's target may live in a cell this very
+    ///   plan frees. Upheld by the engine's HOT decision; replay trusts
+    ///   the verdicts (D2);
+    /// * the plan is CLOSED on the POST-transform redirect set — no
+    ///   redirect surviving the plan points at a slot the plan frees
+    ///   (apply order redirects-then-frees; a pre-transform reading
+    ///   would refuse the only legal plan for a deleted,
+    ///   previously-pruned chain);
+    /// * no slot carries two verdicts; the survivors' total length fits
+    ///   the cell region.
+    ///
+    /// Apply order: redirect markers, then free markers, then relinks
+    /// (into cells still at their old offsets), then the compaction —
+    /// surviving cells copied verbatim into a fresh run growing down
+    /// from the page tail in slot order (the append order — smallest
+    /// slot index deepest), slot values rewritten, `free_offset` reset
+    /// exactly (it may move up), the gap zeroed. Slot indices, slot
+    /// order, and marker states are preserved; `slot_count` never
+    /// shrinks.
+    pub fn apply_prune(&mut self, plan: &PrunePlan) -> Result<(), PageError> {
+        let slot_count = self.slot_count();
+        let array_end = SLOTS_BASE + 2 * slot_count;
+        let in_range = |s: u16| -> Result<usize, PageError> {
+            let idx = s as usize;
+            if idx >= slot_count {
+                return Err(PageError::Malformed("prune slot out of range"));
+            }
+            Ok(idx)
+        };
+        // No slot carries two verdicts: free and redirect-source sets are
+        // disjoint (a relink's disjointness is checked with its from-state).
+        let mut verdicted = std::collections::HashSet::new();
+        for &s in &plan.free {
+            let idx = in_range(s)?;
+            if !verdicted.insert(s) {
+                return Err(PageError::Malformed("slot carries two prune verdicts"));
+            }
+            match read_slot_state(self.buf, idx)? {
+                SlotState::Live(_) | SlotState::Redirect(_) => {}
+                _ => {
+                    return Err(PageError::Malformed(
+                        "prune frees a slot that is neither Live nor Redirect",
+                    ))
+                }
+            }
+        }
+        for &(src, tgt) in &plan.redirects {
+            let src_idx = in_range(src)?;
+            let tgt_idx = in_range(tgt)?;
+            if !verdicted.insert(src) {
+                return Err(PageError::Malformed("slot carries two prune verdicts"));
+            }
+            if src == tgt {
+                return Err(PageError::Malformed(
+                    "redirect retarget names its own slot",
+                ));
+            }
+            match read_slot_state(self.buf, src_idx)? {
+                SlotState::Live(_) | SlotState::Redirect(_) => {}
+                SlotState::Dead | SlotState::Unused => {
+                    return Err(PageError::Malformed(
+                        "redirect source is neither Live nor Redirect",
+                    ))
+                }
+            }
+            // The target must be Live NOW and heap-only NOW: a target
+            // this same plan redirects or frees is refused below (the
+            // post-transform rules) — a redirect at a redirect, or at a
+            // freed slot, would not parse.
+            match read_slot_state(self.buf, tgt_idx)? {
+                SlotState::Live(_) => {}
+                _ => {
+                    return Err(PageError::Malformed(
+                        "redirect target is not a live cell",
+                    ))
+                }
+            }
+        }
+        for &(slot, _) in &plan.relink {
+            let idx = in_range(slot)?;
+            match read_slot_state(self.buf, idx)? {
+                SlotState::Live(_) => {}
+                _ => {
+                    return Err(PageError::Malformed(
+                        "relink names a slot that is not a live cell",
+                    ))
+                }
+            }
+            if plan.free.contains(&slot)
+                || plan.redirects.iter().any(|&(s, _)| s == slot)
+            {
+                return Err(PageError::Malformed(
+                    "relink names a slot the plan removes or redirects",
+                ));
+            }
+        }
+        // Post-transform closure: every surviving redirect names a target
+        // the plan does not free, and a target no other verdict turns
+        // into a redirect.
+        let frees = &plan.free;
+        for &(src, tgt) in &plan.redirects {
+            if frees.contains(&tgt) {
+                return Err(PageError::Malformed(
+                    "plan not closed: a surviving redirect points at a freed slot",
+                ));
+            }
+            if plan.redirects.iter().any(|&(s, _)| s == tgt) {
+                return Err(PageError::Malformed(
+                    "plan not closed: a redirect target is itself redirected",
+                ));
+            }
+            let _ = src;
+        }
+        // The survivors (slots whose post-transform state is Live) must
+        // fit the cell region. Every legal image already satisfies this —
+        // the check is the replay-side guard against a hand-built image
+        // whose live cells double-book their bytes (parse checks each
+        // cell's bounds, not their sum).
+        let mut total: usize = 0;
+        for idx in 0..slot_count {
+            let removed = plan.free.contains(&(idx as u16))
+                || plan.redirects.iter().any(|&(s, _)| s == idx as u16);
+            if removed {
+                continue;
+            }
+            if let SlotState::Live(off) = read_slot_state(self.buf, idx)? {
+                let len = rd_u16(self.buf, off as usize) as usize;
+                total += len;
+            }
+        }
+        if PAGE_SIZE - total < array_end {
+            return Err(PageError::Malformed(
+                "compacted survivors exceed the cell region",
+            ));
+        }
+
+        // ---- Apply: markers, relinks, compaction. Nothing fails below.
+        for &(src, tgt) in &plan.redirects {
+            let word = SlotState::Redirect(tgt).encode();
+            wr_u16(self.buf, SLOTS_BASE + 2 * src as usize, word);
+        }
+        for &s in &plan.free {
+            wr_u16(self.buf, SLOTS_BASE + 2 * s as usize, SLOT_DEAD);
+        }
+        for &(slot, word) in &plan.relink {
+            let off = match read_slot_state(self.buf, slot as usize)? {
+                SlotState::Live(off) => off as usize,
+                _ => unreachable!("validated Live"),
+            };
+            wr_u64(self.buf, off + 18, word.0);
+        }
+        // Compaction: survivors in slot order, deepest first (slot order =
+        // append order), copied verbatim through scratch — no in-place
+        // memmove hazards even on an image whose old layout differs from
+        // the packed one (PG's presorted/copy-out discipline, D3).
+        let mut survivors: Vec<(usize, usize, usize)> = Vec::new(); // (slot idx, old off, len)
+        for idx in 0..slot_count {
+            let removed = plan.free.contains(&(idx as u16))
+                || plan.redirects.iter().any(|&(s, _)| s == idx as u16);
+            if removed {
+                continue;
+            }
+            if let SlotState::Live(off) = read_slot_state(self.buf, idx)? {
+                let len = rd_u16(self.buf, off as usize) as usize;
+                survivors.push((idx, off as usize, len));
+            }
+        }
+        // Slot order maps deepest-first: slot 0's survivor lands at the
+        // page tail (the first append's spot — append_cell carves
+        // downward), each next survivor above it — the packed layout a
+        // fresh append sequence would have produced (P06's byte-identity
+        // law). Bytes go through scratch: no in-place memmove hazards
+        // even when the old layout differs from the packed one (PG's
+        // presorted/copy-out discipline, D3).
+        let total: usize = survivors.iter().map(|&(_, _, len)| len).sum();
+        let pos = PAGE_SIZE - total;
+        let mut scratch: Vec<u8> = Vec::with_capacity(total);
+        for &(_, old_off, len) in &survivors {
+            scratch.extend_from_slice(&self.buf[old_off..old_off + len]);
+        }
+        // new_offs[k] = PAGE_SIZE minus the survivors up to and including
+        // k (forward from the tail); scratch offset for k is the prefix
+        // sum of the lengths before k.
+        let mut prefix = 0usize;
+        for &(idx, _, len) in survivors.iter() {
+            let at = PAGE_SIZE - prefix - len;
+            wr_u16(self.buf, SLOTS_BASE + 2 * idx, at as u16);
+            self.buf[at..at + len]
+                .copy_from_slice(&scratch[prefix..prefix + len]);
+            prefix += len;
+        }
+        debug_assert_eq!(prefix, total);
+        // free_offset reset exactly; the gap — old free slack and every
+        // abandoned cell — zeroed.
+        for b in self.buf[array_end..pos].iter_mut() {
+            *b = 0;
+        }
+        wr_u16(self.buf, 6, pos as u16);
+        Ok(())
+    }
+
+    /// The vacuum step (D1): a Dead slot (storage gone, index cleanup
+    /// done) or a Redirect marker (the engine's row-gone rule ordered
+    /// this call) becomes `Unused`, free for [`PageMut::append_into`].
+    /// Refuses a Live slot (that would alias a future append onto a
+    /// reachable row) and an already-`Unused` slot (a double free) —
+    /// PG asserts the same shape at vacuum (`pruneheap.c:1674-1677`).
+    /// `page_lsn` is NOT touched.
+    pub fn apply_slot_free(&mut self, slot: u16) -> Result<(), PageError> {
+        let idx = slot as usize;
+        if idx >= self.slot_count() {
+            return Err(PageError::Malformed("slot index out of range"));
+        }
+        match read_slot_state(self.buf, idx)? {
+            SlotState::Dead | SlotState::Redirect(_) => {}
+            state => return Err(PageError::SlotNotFree { slot, state }),
+        }
+        wr_u16(self.buf, SLOTS_BASE + 2 * idx, SLOT_UNUSED);
+        Ok(())
+    }
+
+    /// The deleter stamp as one record-facing step (record 11's apply):
+    /// `xmax` written, the next word's lock bits applied clear-then-OR
+    /// (exactly [`NEXT_XMAX_LOCK_ONLY`] and [`NEXT_XMAX_UPDATES_KEY`]
+    /// are cleared from the current word, then the record's bits are
+    /// set — every other flag survives; PG's `heapam_xlog.c` lock-bit
+    /// law), and `clear_next` additionally zeroes the pointer and
+    /// [`NEXT_HEAP_ONLY`] plus [`NEXT_HAS_NEXT`] (a pure delete ends the
+    /// chain). `next_flags` carrying any bit outside the lock mask is
+    /// refused BEFORE any write (validate-then-mutate); a marker slot
+    /// refuses with [`PageError::SlotNotLive`]; an out-of-range slot is
+    /// `Malformed` (a record-named slot is data). `page_lsn` is NOT
+    /// touched.
+    pub fn stamp_deleter(
+        &mut self,
+        slot: u16,
+        xmax: VersionWord,
+        next_flags: u16,
+        clear_next: bool,
+    ) -> Result<(), PageError> {
+        const LOCK_MASK: u16 = NEXT_XMAX_LOCK_ONLY | NEXT_XMAX_UPDATES_KEY;
+        if next_flags & !LOCK_MASK != 0 {
+            return Err(PageError::Malformed(
+                "deleter stamp's flags carry bits outside the lock-flag mask",
+            ));
+        }
+        let idx = slot as usize;
+        if idx >= self.slot_count() {
+            return Err(PageError::Malformed("slot index out of range"));
+        }
+        let off = match read_slot_state(self.buf, idx)? {
+            SlotState::Live(off) => off as usize,
+            state => return Err(PageError::SlotNotLive { slot, state }),
+        };
+        wr_u64(self.buf, off + 10, xmax.0);
+        let cur = rd_u64(self.buf, off + 18);
+        let mut flags = ((cur >> 48) as u16 & !LOCK_MASK) | next_flags;
+        let word = if clear_next {
+            flags &= !(NEXT_HAS_NEXT | NEXT_HEAP_ONLY);
+            (flags as u64) << 48
+        } else {
+            (cur & !(0xFFFFu64 << 48)) | ((flags as u64) << 48)
+        };
+        wr_u64(self.buf, off + 18, word);
+        Ok(())
+    }
+}
+
+/// The prune verdicts (page design D2), carried verbatim in the
+/// `HEAP_PRUNE` record — replay never re-derives them (D2's law: no
+/// watermark, no engine state at replay).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrunePlan {
+    /// Slots whose storage is removed → Dead. A Live slot's cell goes;
+    /// a Redirect marker whose chain fully died demotes (D1's
+    /// Redirect → Dead row, PG's whole-chain-death).
+    pub free: Vec<u16>,
+    /// (source, target): the root's marker written or retargeted at the
+    /// newest surviving same-page version. Source Live (new marker,
+    /// cell freed) or Redirect (re-prune retarget); target Live and
+    /// heap-only, and not itself removed or redirected by this plan.
+    pub redirects: Vec<(u16, u16)>,
+    /// Chain rewrites around removed middle versions: the full next
+    /// word to write on a surviving Live cell (the engine computed it;
+    /// replay writes it verbatim).
+    pub relink: Vec<(u16, NextWord)>,
+}
+
+/// The redo primitives (page design D4) — the format authority is the
+/// one legal writer of heap page bytes, and these functions ARE its
+/// replay surface. Each takes only the page image and decoded record
+/// fields (L2's redo binding: no engine state, no status table, no
+/// LSN — idempotence-by-LSN stays the caller's check, and `page_lsn`
+/// stamping stays with the caller). Every primitive validates through
+/// the same rules the compute-side mutators use: a replayed record is
+/// refused, never half-applied, on any disagreement with the image.
+pub mod redo {
+    use super::*;
+
+    /// Record 10's apply (heap-dml §7): `slot == slot_count` appends a
+    /// fresh cell (a never-written page initializes in place — D8's
+    /// blank-page law); `slot < slot_count` reuses an `Unused` slot
+    /// ([`PageMut::append_into`]); a Live/Dead/Redirect slot or a slot
+    /// beyond `slot_count` (any fullness — PG's offset law) refuses. A
+    /// fresh append past the page's room returns [`PageError::Full`]
+    /// (the caller's spill signal); a reuse past it is a divergence and
+    /// refuses. The cell is validated through [`parse_cell`] — corrupt
+    /// bytes refuse before anything is written.
+    pub fn apply_heap_insert_v2(
+        img: &mut [u8; PAGE_SIZE],
+        slot: u16,
+        cell: &[u8],
+    ) -> Result<(), PageError> {
+        let parsed = parse_cell(cell)?;
+        if !is_initialized(img) {
+            let mut pm = PageMut::init(img);
+            if slot != 0 {
+                return Err(PageError::Malformed(
+                    "insert names a nonzero slot on a never-written page",
+                ));
+            }
+            return pm.append_cell(parsed.xmin, parsed.payload).map(|_| ());
+        }
+        let mut pm = PageMut::wrap(img)?;
+        let count = pm.slot_count() as u16;
+        if slot < count {
+            pm.append_into(slot, parsed.xmin, parsed.payload)
+        } else if slot == count {
+            pm.append_cell(parsed.xmin, parsed.payload).map(|_| ())
+        } else {
+            Err(PageError::Malformed(
+                "insert names a slot beyond slot_count (any fullness)",
+            ))
+        }
+    }
+
+    /// Record 11's apply: [`PageMut::stamp_deleter`] — the deleter word,
+    /// the lock bits clear-then-OR, `clear_next` ending the chain.
+    pub fn apply_stamp_deleter(
+        img: &mut [u8; PAGE_SIZE],
+        slot: u16,
+        xmax: VersionWord,
+        next_flags: u16,
+        clear_next: bool,
+    ) -> Result<(), PageError> {
+        let mut pm = PageMut::wrap(img)?;
+        pm.stamp_deleter(slot, xmax, next_flags, clear_next)
+    }
+
+    /// Record 12's apply: the chain word written verbatim on a live
+    /// cell. The caller (the redo dispatch) owns the HEAP_ONLY
+    /// self-consistency check — it, not the page, knows the record's
+    /// page number.
+    pub fn apply_relink(
+        img: &mut [u8; PAGE_SIZE],
+        slot: u16,
+        next: NextWord,
+    ) -> Result<(), PageError> {
+        let mut pm = PageMut::wrap(img)?;
+        // Record-named slots are data: range-check here, before the
+        // engine-facing mutator's assert (CONTEXT invariant 7's split).
+        if slot as usize >= pm.slot_count() {
+            return Err(PageError::Malformed("slot index out of range"));
+        }
+        pm.set_next(slot, next)
+    }
+
+    /// Record 13's apply: [`PageMut::apply_prune`]. A never-written
+    /// page has nothing to prune and refuses.
+    pub fn apply_prune(img: &mut [u8; PAGE_SIZE], plan: &PrunePlan) -> Result<(), PageError> {
+        if !is_initialized(img) {
+            return Err(PageError::Uninitialized);
+        }
+        let mut pm = PageMut::wrap(img)?;
+        pm.apply_prune(plan)
+    }
+
+    /// Record 14's apply: [`PageMut::apply_slot_free`]. A never-written
+    /// page has nothing to free and refuses.
+    pub fn apply_slot_free(img: &mut [u8; PAGE_SIZE], slot: u16) -> Result<(), PageError> {
+        if !is_initialized(img) {
+            return Err(PageError::Uninitialized);
+        }
+        let mut pm = PageMut::wrap(img)?;
+        pm.apply_slot_free(slot)
+    }
 }
 
 #[cfg(test)]
