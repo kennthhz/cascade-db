@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cascade_logstore::LogStore;
-use cascade_page::PageMut;
+use cascade_page::{PageMut, PrunePlan};
 use cascade_pagestore::{Config, HeapInsertRedo, PageStore};
 use cascade_redo::MAX_CELL_LEN;
 use cascade_storage_api::fake::{test_ctx, MemBlockDevice};
@@ -1164,4 +1164,438 @@ pub fn append_group<D: BlockDevice + 'static>(
         })
     });
     (end, records)
+}
+
+// ---------------------------------------------------------------------------
+// The heap-dml generator: random update/delete/prune groups that are
+// always LEGAL (every verdict's from-state, closure on the post-transform
+// redirect set, insert-before-update), driven by a shadow model of each
+// cycle page's slot states. The plans are data — the store and the
+// reference replay apply the same bytes — so the generator's only duty is
+// plan legality; the differential law then checks the two appliers.
+// ---------------------------------------------------------------------------
+
+/// The engine-side half of the heap design's planner, as the test's shadow:
+/// what one slot of a cycle page is, and what its chain link names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShadowSlot {
+    /// A live cell; `deleted` is the MVCC stamp (the prune's eligibility).
+    /// `next` names the same-page successor (heap-only links only — this
+    /// generator's chains never cross pages) while the cell is a stub
+    /// root is modelled as `next` pointing out of range, which never
+    /// happens here.
+    Live {
+        deleted: bool,
+        next: Option<u16>,
+        heap_only: bool,
+    },
+    /// The prune's marker, pointing at the newest surviving version.
+    Redirect(u16),
+    Dead,
+    Unused,
+}
+
+/// One cycle page's shadow, plus the generator's cursor state.
+pub struct HeapDmlGen {
+    pub segment: SegmentId,
+    pub base_page: u32,
+    /// The CURRENT cycle page's slots (the generator prunes and vacuums
+    /// one page at a time, retiring to a fresh page when it is full).
+    slots: Vec<ShadowSlot>,
+    /// Roots: slots that carry index entries (fresh appends and reuse
+    /// inserts); HOT-update-created slots are chain members, not roots.
+    roots: Vec<u16>,
+    rng: Rng,
+    xid: u64,
+    /// Payloads carry a tag byte so divergence is visible.
+    tag: u8,
+}
+
+impl HeapDmlGen {
+    pub fn new(seed: u64, segment: SegmentId, base_page: u32) -> Self {
+        HeapDmlGen {
+            segment,
+            base_page,
+            slots: Vec::new(),
+            roots: Vec::new(),
+            rng: Rng::new(seed),
+            xid: 9_000,
+            tag: b'G',
+        }
+    }
+
+    fn cell(&self, xid: u64, tag: u8) -> Vec<u8> {
+        cascade_page::encode_cell(VersionWord::uncommitted(TxnId(xid)), &[tag; 12])
+            .expect("a test cell fits")
+    }
+
+    fn commit(xid: u64) -> WalRecord {
+        WalRecord::CommitTxn {
+            xid,
+            commit_ts: Hlc(xid),
+        }
+    }
+
+    /// The live, undeleted tips a HOT update may build on: roots and
+    /// markers' targets whose chain ends at a live version.
+    fn updatable(&self) -> Vec<u16> {
+        let mut out = Vec::new();
+        for &r in &self.roots {
+            match self.slots.get(r as usize) {
+                Some(ShadowSlot::Live { deleted: false, .. }) => out.push(r),
+                Some(ShadowSlot::Redirect(t)) => {
+                    if let Some(ShadowSlot::Live { deleted: false, .. }) =
+                        self.slots.get(*t as usize)
+                    {
+                        out.push(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn deletable(&self) -> Vec<u16> {
+        // Any live, undeleted cell whose deletion kills no survivor:
+        // chain tips and standalone rows. A middle version is never
+        // deleted here (a delete always names the locator's newest).
+        let mut out = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let ShadowSlot::Live {
+                deleted: false,
+                next,
+                ..
+            } = slot {
+                let is_middle = match next {
+                    Some(t) => {
+                        matches!(self.slots.get(*t as usize), Some(ShadowSlot::Live { .. }))
+                    }
+                    None => false,
+                };
+                // A middle (its successor exists on this page) is not
+                // deletable; tips and standalone rows are.
+                if !is_middle {
+                    out.push(i as u16);
+                }
+            }
+        }
+        out
+    }
+
+    /// The prune plan for the current page, computed the way the engine's
+    /// planner computes it (heap design 7.1), and legal by construction:
+    /// from-states hold, targets are live and in range, and closure holds
+    /// on the post-transform redirect set.
+    fn plan_prune(&self) -> PrunePlan {
+        let mut plan = PrunePlan {
+            free: Vec::new(),
+            redirects: Vec::new(),
+            relink: Vec::new(),
+        };
+        // The on-page chain from a slot: follow same-page links.
+        let chain_of = |mut from: u16| -> Vec<u16> {
+            let mut chain = vec![from];
+            loop {
+                match self.slots.get(from as usize) {
+                    Some(ShadowSlot::Live {
+                        next: Some(t),
+                        ..
+                    }) if self.slots.get(*t as usize).is_some() => {
+                        chain.push(*t);
+                        from = *t;
+                    }
+                    _ => break,
+                }
+            }
+            chain
+        };
+        // Roots and markers drive the verdicts; every on-page version
+        // belongs to exactly one chain.
+        let mut claimed: Vec<u16> = Vec::new();
+        for &r in &self.roots {
+            match self.slots.get(r as usize) {
+                Some(ShadowSlot::Redirect(t)) => {
+                    // The marker's target chain: retarget to its live tip
+                    // or demote the whole chain (Redirect -> Dead).
+                    let chain = chain_of(*t);
+                    let tip = *chain.last().expect("a chain has its start");
+                    match self.slots.get(tip as usize) {
+                        Some(ShadowSlot::Live { deleted: false, .. }) => {
+                            if tip != r {
+                                plan.redirects.push((r, tip));
+                            }
+                            for m in &chain {
+                                if *m != tip {
+                                    plan.free.push(*m);
+                                }
+                            }
+                        }
+                        _ => {
+                            // The whole chain died: the marker demotes.
+                            plan.free.push(r);
+                            for m in chain {
+                                plan.free.push(m);
+                            }
+                        }
+                    }
+                    claimed.push(r);
+                }
+                Some(ShadowSlot::Live { .. }) => {
+                    let chain = chain_of(r);
+                    let tip = *chain.last().expect("a chain has its start");
+                    match self.slots.get(tip as usize) {
+                        Some(ShadowSlot::Live { deleted: false, .. }) => {
+                            // Live tip: the root redirects (or stands);
+                            // middles go.
+                            if tip != r {
+                                plan.redirects.push((r, tip));
+                            }
+                            for m in &chain {
+                                if *m != r && *m != tip {
+                                    plan.free.push(*m);
+                                }
+                            }
+                        }
+                        _ => {
+                            // Whole-chain death: every member frees.
+                            for m in chain {
+                                plan.free.push(m);
+                            }
+                        }
+                    }
+                    claimed.push(r);
+                }
+                _ => {}
+            }
+        }
+        let _ = claimed;
+        plan
+    }
+
+    /// Applies the verdicts to the shadow — the same transform the page
+    /// applies, minus the bytes.
+    fn shadow_prune(&mut self, plan: &PrunePlan) {
+        for &slot in &plan.free {
+            self.slots[slot as usize] = ShadowSlot::Dead;
+        }
+        for &(src, tgt) in &plan.redirects {
+            self.slots[src as usize] = ShadowSlot::Redirect(tgt);
+        }
+    }
+
+    /// One random legal group: returns the records and applies their
+    /// effect to the shadow. `commit` closes every group.
+    pub fn next_group(&mut self) -> Vec<WalRecord> {
+        self.xid += 1;
+        let xid = self.xid;
+        self.tag = self.tag.wrapping_add(1);
+        let seg = self.segment;
+
+        // Retire a full page: prune + vacuum, then a fresh page next time.
+        // Never open a page with a prune: an all-empty plan on a
+        // never-written page is refused by the format (Uninitialized) —
+        // and pointless.
+        if self.slots.is_empty() {
+            // fall through to an insert below
+        } else if self.slots.len() >= 12 {
+            let plan = self.plan_prune();
+            self.shadow_prune(&plan);
+            let mut records = vec![WalRecord::HeapPrune {
+                xid,
+                segment: seg,
+                page_no: self.base_page,
+                free: plan.free.clone(),
+                redirects: plan.redirects.clone(),
+                relink: vec![],
+            }];
+            let dead: Vec<u16> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| **s == ShadowSlot::Dead)
+                .map(|(i, _)| i as u16)
+                .collect();
+            for slot in dead {
+                records.push(WalRecord::HeapSlotFree {
+                    xid,
+                    segment: seg,
+                    page_no: self.base_page,
+                    slot,
+                });
+                self.slots[slot as usize] = ShadowSlot::Unused;
+            }
+            records.push(Self::commit(xid));
+            self.base_page += 1;
+            self.slots.clear();
+            self.roots.clear();
+            return records;
+        }
+
+        // A random legal operation on the current page.
+        let page = self.base_page;
+        let roll = self.rng.below(10);
+        match roll {
+            // Insert a fresh row (new slot or reuse of an Unused one).
+            0..=3 => {
+                let reuse = self
+                    .slots
+                    .iter()
+                    .position(|s| *s == ShadowSlot::Unused)
+                    .map(|i| i as u16);
+                let (slot, fresh) = match reuse {
+                    Some(s) => (s, false),
+                    None => (self.slots.len() as u16, true),
+                };
+                let cell = self.cell(xid, self.tag);
+                self.slots.resize(self.slots.len().max(slot as usize + 1), ShadowSlot::Unused);
+                self.slots[slot as usize] = ShadowSlot::Live {
+                    deleted: false,
+                    next: None,
+                    heap_only: false,
+                };
+                if fresh {
+                    self.roots.push(slot);
+                } else if !self.roots.contains(&slot) {
+                    self.roots.push(slot);
+                }
+                vec![
+                    WalRecord::HeapInsertV2 {
+                        xid,
+                        segment: seg,
+                        page_no: page,
+                        slot,
+                        cell,
+                    },
+                    Self::commit(xid),
+                ]
+            }
+            // A HOT update of an updatable root (or marker target).
+            4..=6 => {
+                let ups = self.updatable();
+                if ups.is_empty() {
+                    return self.next_group();
+                }
+                let pick = ups[(self.rng.below(ups.len() as u64)) as usize];
+                let new_slot = self.slots.len() as u16;
+                let target = match self.slots[pick as usize] {
+                    ShadowSlot::Redirect(t) => t,
+                    _ => pick,
+                };
+                let hot_link = cascade_page::NextWord::chain(
+                    page,
+                    new_slot,
+                    cascade_page::NEXT_HEAP_ONLY,
+                )
+                .0;
+                self.slots[target as usize] = ShadowSlot::Live {
+                    deleted: true,
+                    next: Some(new_slot),
+                    heap_only: true,
+                };
+                self.slots.push(ShadowSlot::Live {
+                    deleted: false,
+                    next: None,
+                    heap_only: false,
+                });
+                let stamp_slot = pick;
+                vec![
+                    WalRecord::HeapStampDeleter {
+                        xid,
+                        segment: seg,
+                        page_no: page,
+                        slot: stamp_slot,
+                        xmax: VersionWord::uncommitted(TxnId(xid)).0,
+                        next_flags: 0,
+                        clear_next: false,
+                    },
+                    WalRecord::HeapRelink {
+                        xid,
+                        segment: seg,
+                        page_no: page,
+                        slot: stamp_slot,
+                        next: hot_link,
+                    },
+                    WalRecord::HeapInsertV2 {
+                        xid,
+                        segment: seg,
+                        page_no: page,
+                        slot: new_slot,
+                        cell: self.cell(xid, self.tag),
+                    },
+                    Self::commit(xid),
+                ]
+            }
+            // A delete of a tip or standalone row.
+            7..=8 => {
+                let dels = self.deletable();
+                if dels.is_empty() {
+                    return self.next_group();
+                }
+                let pick = dels[(self.rng.below(dels.len() as u64)) as usize];
+                self.slots[pick as usize] = ShadowSlot::Live {
+                    deleted: true,
+                    next: None,
+                    heap_only: false,
+                };
+                vec![
+                    WalRecord::HeapStampDeleter {
+                        xid,
+                        segment: seg,
+                        page_no: page,
+                        slot: pick,
+                        xmax: VersionWord::uncommitted(TxnId(xid)).0,
+                        next_flags: 0,
+                        clear_next: true,
+                    },
+                    Self::commit(xid),
+                ]
+            }
+            // A mid-page prune (the page-retirement path handles the rest);
+            // with nothing rooted yet, fall through to an insert.
+            9 if self.roots.is_empty() => self.next_group(),
+            _ if self.roots.is_empty() => self.next_group(),
+            _ => {
+                let plan = self.plan_prune();
+                self.shadow_prune(&plan);
+                let mut records = vec![WalRecord::HeapPrune {
+                    xid,
+                    segment: seg,
+                    page_no: page,
+                    free: plan.free.clone(),
+                    redirects: plan.redirects.clone(),
+                    relink: vec![],
+                }];
+                let dead: Vec<u16> = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| **s == ShadowSlot::Dead)
+                    .map(|(i, _)| i as u16)
+                    .collect();
+                for slot in dead {
+                    records.push(WalRecord::HeapSlotFree {
+                        xid,
+                        segment: seg,
+                        page_no: page,
+                        slot,
+                    });
+                    self.slots[slot as usize] = ShadowSlot::Unused;
+                }
+                records.push(Self::commit(xid));
+                records
+            }
+        }
+    }
+
+    /// Appends one random heap-DML group to the log and the reference.
+    pub fn push_random_heap_dml<D: BlockDevice + 'static>(
+        &mut self,
+        wl: &mut Workload,
+        node: &Node<D>,
+        scope: ScopeId,
+    ) -> Result<Lsn, StoreError> {
+        let records = self.next_group();
+        wl.push_records(node, scope, &records)
+    }
 }

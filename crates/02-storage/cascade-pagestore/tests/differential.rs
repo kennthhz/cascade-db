@@ -164,3 +164,84 @@ fn flush_reports_what_it_did() {
         "the manifest names the ingested LSN"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The heap-dml differential (T01, T02): random update/delete/prune
+// workloads on the heap-DML segment, replayed by the reference through
+// the same primitives the store runs (D10), compared byte for byte at
+// every checkpoint — and every checkpoint read as-of (replay_until's
+// law: every intermediate read equals the replay).
+// ---------------------------------------------------------------------------
+
+/// T01 — the random mixed workload: type-5 groups on the type-5 segments,
+/// heap-DML groups on the heap-DML segment (the eras never share one),
+/// squeezed so pages cycle through disk. Every 40 groups: a checkpoint
+/// and a full byte-for-byte comparison. At the end: the whole history
+/// as-of (T02).
+#[test]
+fn random_mixed_workloads_equal_the_replay_t01() {
+    let node = boot(Arc::new(MemBlockDevice::new()), squeezed(CACHE, DIRTY));
+    create_scope(&node, SCOPE);
+    let mut wl = Workload::new(0x7E01_D11);
+    let mut gen = HeapDmlGen::new(0x6E7E_055, SegmentId(5), 0);
+
+    let mut compared = 0usize;
+    for group in 0..200 {
+        if group % 3 == 2 {
+            gen.push_random_heap_dml(&mut wl, &node, SCOPE)
+                .expect("heap-dml group appends");
+        } else {
+            wl.push_random(&node, SCOPE).expect("type-5 group appends");
+        }
+        if group % 40 == 39 {
+            wl.checkpoint();
+            compared += verify(&node, SCOPE, &wl.reference, wl.reference.end);
+        }
+    }
+    wl.checkpoint();
+    compared += verify(&node, SCOPE, &wl.reference, wl.reference.end);
+    assert!(compared >= 20, "pages compared at checkpoints: {compared}");
+
+    // The heap-DML segment really did the work its generator says.
+    let seg5 = wl.reference.high(SegmentId(5));
+    assert!(
+        seg5.unwrap_or(0) >= 1,
+        "the heap-DML segment retired a page (highest: {seg5:?})"
+    );
+
+    // T02 — replay_until: every past checkpoint read as-of is either
+    // exactly the historical image or TooOld (the base already newer);
+    // never a newer image, never a skipped record's absence.
+    let checked = verify_history(&node, SCOPE, &wl.reference);
+    assert!(checked >= 10, "as-of reads checked: {checked}");
+    let stats = node.pages.stats(SCOPE).expect("the scope");
+    assert_eq!(stats.ingested, wl.reference.end);
+}
+
+
+/// T02 — replay_until: after EVERY group of an update/delete/prune
+/// workload, every page read as-of that boundary equals the replay at
+/// that boundary, byte for byte — the chain is still live, so a record
+/// skipped or applied at the wrong boundary shows immediately (the
+/// end-of-run history cannot: later prunes re-converge the bytes, and
+/// below the materialized point the answer is TooOld). Mutation run:
+/// cascade-redo's S17 boundary off by one on the relink arm fails here
+/// (R01 catches it at the primitive; this catches it through the store).
+#[test]
+fn replay_until_every_boundary_equals_the_replay_t02() {
+    let node = boot(Arc::new(MemBlockDevice::new()), no_backpressure(64));
+    create_scope(&node, SCOPE);
+    let mut wl = Workload::new(0x7E02_D11);
+    let mut gen = HeapDmlGen::new(0x1E02_055, SegmentId(5), 0);
+
+    for group in 0..60 {
+        if group % 3 == 2 {
+            gen.push_random_heap_dml(&mut wl, &node, SCOPE)
+                .expect("heap-dml group appends");
+        } else {
+            wl.push_random(&node, SCOPE).expect("type-5 group appends");
+        }
+        catch_up(&node, SCOPE, wl.reference.end).expect("ingests");
+        verify(&node, SCOPE, &wl.reference, wl.reference.end);
+    }
+}
