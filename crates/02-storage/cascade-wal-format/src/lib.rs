@@ -567,7 +567,15 @@ pub fn decode(buf: &[u8]) -> Result<Decoded, DecodeError> {
             let slot = u16::from_le_bytes(payload[8..10].try_into().expect("2 bytes"));
             let xmax = u64::from_le_bytes(payload[10..18].try_into().expect("8 bytes"));
             let next_flags = u16::from_le_bytes(payload[18..20].try_into().expect("2 bytes"));
-            let clear_next = payload[20] != 0;
+            // Canonical byte: exactly 0 or 1. Any other value disagrees
+            // with the type's shape — only a buggy encoder produces one
+            // (round-2 review finding 6: `!= 0` normalized 0x07 into
+            // `true`, the family's one non-canonical byte).
+            let clear_next = match payload[20] {
+                0 => false,
+                1 => true,
+                _ => return Err(DecodeError::Corruption),
+            };
             WalRecord::HeapStampDeleter {
                 xid,
                 segment,
@@ -595,9 +603,9 @@ pub fn decode(buf: &[u8]) -> Result<Decoded, DecodeError> {
             }
         }
         // Verdict lists: three u32 counts, then the entries. Minimum payload
-        // is 8 (segment+page) + 12 (counts) = 20 " an all-empty verdict
+        // is 8 (segment+page) + 12 (counts) = 20 — an all-empty verdict
         // list is a legal prune (a compact-only pass). The counts must add
-        // up exactly " a CRC-valid record whose lists overrun its payload
+        // up exactly — a CRC-valid record whose lists overrun its payload
         // is a buggy encoder, refused.
         TYPE_HEAP_PRUNE if payload.len() >= 20 => {
             let segment = SegmentId(u32::from_le_bytes(
@@ -705,8 +713,7 @@ pub fn decode(buf: &[u8]) -> Result<Decoded, DecodeError> {
 /// The type bytes this decoder can actually decode. A byte absent from
 /// this list must refuse as [`DecodeError::UnknownRecordType`] — version
 /// skew, named — never as `Corruption`, which reads as bit rot and sends
-/// the operator chasing hardware. All nine F3 bytes decode since T1.3
-/// (HEAP_INSERT's arm landed); the next addition is a *new* type byte.
+/// the operator chasing hardware. All fourteen F3 bytes decode since T1.3 (HEAP_INSERT's arm landed; types 10-14, the heap DML family, since the heap-dml slice); the next addition is a *new* type byte.
 fn is_known_type(t: u8) -> bool {
     matches!(
         t,

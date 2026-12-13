@@ -133,8 +133,9 @@ pub trait RedoPlan: Send + Sync {
 /// (`HeapInsert`) appended to its segment's pages under the sequential-fill
 /// rule. Transaction markers, the closed-timestamp heartbeat and the HLC
 /// high-water record are page-neutral and inert here. Everything else —
-/// `LegacyInsert`, a row image from before the page format, and the
-/// reserved bulk-load and unlogged-marker families — is a record this plan
+/// `LegacyInsert`, a row image from before the page format, the reserved
+/// bulk-load and unlogged-marker families, and the heap DML family (types
+/// 10–14, until their by-name routing lands) — is a record this plan
 /// cannot apply and is not known to touch no page, and is refused rather
 /// than skipped.
 ///

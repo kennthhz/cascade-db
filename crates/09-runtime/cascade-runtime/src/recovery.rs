@@ -96,6 +96,17 @@ pub enum RecoveryError {
     /// or bit-flipped format. Same refuse posture as a CRC failure.
     #[error("wal record version {version} is unknown to this build — refusing boot")]
     UnknownVersion { version: u32 },
+    /// The log carries a heap DML record (types 10–14): page-level replay
+    /// that belongs to the page store's scope recovery, not this runtime
+    /// seed-row walk. Same refuse posture as an unknown type — and never a
+    /// silent skip, which would boot over a page change the seed never
+    /// carried (the round-2 review's blocking finding: the match arm had
+    /// to refuse by name, exactly as cascade-redo and the page store's
+    /// plan do).
+    #[error(
+        "wal record at {lsn:?} is heap DML (types 10-14) — the runtime walk applies no page records, refusing boot"
+    )]
+    HeapDmlRecord { lsn: Lsn },
     #[error("recovery io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -202,6 +213,16 @@ fn replay_record(
         | cascade_wal::WalRecord::HlcHighWater { .. }
         | cascade_wal::WalRecord::BulkLoad
         | cascade_wal::WalRecord::UnloggedMarker => {}
+        // Heap DML (types 10-14): page-level records. Skipping them would
+        // let boot advance past page changes this walk never applied — the
+        // same law the page store's plan and cascade-redo enforce.
+        cascade_wal::WalRecord::HeapInsertV2 { .. }
+        | cascade_wal::WalRecord::HeapStampDeleter { .. }
+        | cascade_wal::WalRecord::HeapRelink { .. }
+        | cascade_wal::WalRecord::HeapPrune { .. }
+        | cascade_wal::WalRecord::HeapSlotFree { .. } => {
+            return Err(RecoveryError::HeapDmlRecord { lsn: cursor });
+        }
     }
     Ok(())
 }

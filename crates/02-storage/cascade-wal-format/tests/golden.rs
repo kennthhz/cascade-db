@@ -129,7 +129,7 @@ fn group_end_rides_exactly_the_flagged_records() {
 }
 
 // ---------------------------------------------------------------------------
-// The heap DML family: types 10"14 (heap H8). The payloads are one-way
+// The heap DML family: types 10–14 (heap H8). The payloads are one-way
 // doors like the header above: field for field, little-endian, in these
 // offsets.
 // ---------------------------------------------------------------------------
@@ -417,5 +417,33 @@ fn a_prune_whose_counts_disagree_with_its_payload_refuses() {
     assert!(
         matches!(decode(&bytes), Err(DecodeError::Corruption)),
         "counts that disagree with the payload are corruption"
+    );
+}
+
+/// The clear_next byte is canonical — exactly 0 or 1 (round-2 review,
+/// finding 6). A CRC-valid STAMP_DELETER carrying 7 in the boolean byte
+/// refuses as corruption instead of normalizing to `true`: the crate's
+/// strictness law leaves the family no non-canonical byte.
+#[test]
+fn a_stamp_deleter_with_a_non_canonical_clear_byte_refuses() {
+    let rec = WalRecord::HeapStampDeleter {
+        xid: 7,
+        segment: SegmentId(1),
+        page_no: 5,
+        slot: 3,
+        xmax: 0x42,
+        next_flags: 1,
+        clear_next: true,
+    };
+    let mut bytes = encode(&rec, Lsn(0x100), 1);
+    let clear = HEADER_LEN + 20;
+    assert_eq!(bytes[clear], 1, "test sanity: clear_next canonical");
+    bytes[clear] = 7;
+    let n = bytes.len();
+    let crc = crc32fast::hash(&bytes[..n - CRC_LEN]);
+    bytes[n - CRC_LEN..].copy_from_slice(&crc.to_le_bytes());
+    assert!(
+        matches!(decode(&bytes), Err(DecodeError::Corruption)),
+        "a non-canonical boolean byte disagrees with the type's shape"
     );
 }

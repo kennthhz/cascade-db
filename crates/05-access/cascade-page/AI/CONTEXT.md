@@ -19,7 +19,7 @@ offset  8: page_lsn        u64   reserved ZERO in M6 — the stamp lives where t
                                  is format-complete so replay-from-pages needs
                                  no format change.
 offset 16: reserved 16 bytes (zero)
-offset 32: slot array — slot_count × u16 LE cell offsets, growing UP
+offset 32: slot array — slot_count × u16 LE: a live cell offset or a D1 marker (SlotState), growing UP
 tail:     cells growing DOWN from PAGE_SIZE
 ```
 

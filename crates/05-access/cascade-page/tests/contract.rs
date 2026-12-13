@@ -325,6 +325,26 @@ fn parse_refuses_broken_markers_p01() {
         PageView::parse(&buf),
         Err(PageError::Malformed("redirect target out of range"))
     ));
+    // Redirect-to-self: the slot's own raw word IS the marker, so the
+    // target reads as a marker — refused like any redirect at non-storage
+    // (round 2, finding 4).
+    let self_redirect = |slot2: u16| {
+        let mut buf = [0u8; PAGE_SIZE];
+        let mut page = PageMut::init(&mut buf);
+        for _ in 0..2 {
+            page.append_cell(VW::uncommitted(TxnId(1)), b"row").expect("fits");
+        }
+        // Slot 1 points at itself with the marker word; slot 0 stays live
+        // so the only defect is the self-redirect.
+        buf[SLOTS_BASE + 2..SLOTS_BASE + 4].copy_from_slice(&slot2.to_le_bytes());
+        buf
+    };
+    let buf = self_redirect(SLOT_REDIRECT | 1);
+    assert!(matches!(
+        PageView::parse(&buf),
+        Err(PageError::Malformed("redirect target is not a live cell"))
+    ));
+
     // Redirect target is itself a marker (redirect-to-redirect, and
     // redirect-to-Dead — same refusal, same reason).
     let buf = build(SLOT_DEAD, SLOT_REDIRECT | 1);
@@ -393,6 +413,20 @@ fn append_into_reuses_only_unused_slots_p04() {
     assert!(matches!(
         page.append_into(b, VW::uncommitted(TxnId(3)), b"x"),
         Err(PageError::SlotNotFree { slot, state: SlotState::Dead }) if slot == b
+    ));
+    // A redirect marker refuses reuse too — the case round 2 flagged as
+    // the silently dangerous one: reusing a redirecting slot would orphan
+    // every index entry resolving through it (target reachable, pointer
+    // gone). The refusal must stay pinned.
+    buf[SLOTS_BASE + 2 * b as usize..SLOTS_BASE + 2 * b as usize + 2]
+        .copy_from_slice(&SLOT_REDIRECT.to_le_bytes());
+    let mut page = PageMut::wrap(&mut buf).expect("wraps");
+    assert!(matches!(
+        page.append_into(b, VW::uncommitted(TxnId(3)), b"x"),
+        Err(PageError::SlotNotFree {
+            slot,
+            state: SlotState::Redirect(0)
+        }) if slot == b
     ));
     // An out-of-range slot refuses as data (diagnosable, not a panic).
     assert!(matches!(
