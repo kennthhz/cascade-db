@@ -152,7 +152,7 @@ Dead      = 0xC000                no storage; index cleanup pending
 Unused    = 0xE000                free for slot reuse
 ```
 
-Decode order: bit 15 clear → Live; else bit 14 clear → Redirect; else bit 13 clear → Dead; else Unused. `MAX_SLOTS = 4080` fits the u15 redirect target with room to spare.
+Decode order: bit 15 clear → Live; else bit 14 clear → Redirect; else the exact words `0xC000` (Dead) and `0xE000` (Unused). Tightened at landing (heap-dml slice, review round 1 finding 6): the marker words are exact — a value in `0xC001..0xDFFF` or `0xE001..0xFFFF` is not a legal encoding and refuses as malformed, rather than silently decoding as a marker with its stray low bits lost. `MAX_SLOTS = 4080` fits the u15 redirect target with room to spare.
 
 (Contrast with PG: its line pointer is 4 bytes — offset, length, and flags together. Here the slot is a bare 2-byte offset; the cell's own `len` prefix carries the length, so markers had to come out of the offset's unused high bits.)
 

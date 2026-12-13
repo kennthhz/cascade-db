@@ -603,12 +603,16 @@ impl<'a> PageMut<'a> {
             SlotState::Unused => {}
             state => return Err(PageError::SlotNotFree { slot, state }),
         }
-        let slot_array_end = SLOTS_BASE + 2 * idx;
-        // The cell may start at the slot array's end but never inside the
-        // array itself (the entries behind `slot_array_end` belong to
-        // other slots).
+        // The cell must start at or after the SLOT ARRAY's end — every
+        // entry, not just this slot's: `idx`'s own entry sits at
+        // `SLOTS_BASE + 2 * idx`, and the entries behind it belong to the
+        // other slots (review-round-1 fix: the bound was that entry's own
+        // offset, so a non-final Unused slot on a nearly-full page let the
+        // cell land inside the array and the page stopped parsing). No
+        // `+ 2` here — unlike `append_cell`, no new entry is written.
+        let array_end = SLOTS_BASE + 2 * self.slot_count();
         let new_free = match self.free_offset().checked_sub(cell_len) {
-            Some(f) if f >= slot_array_end => f,
+            Some(f) if f >= array_end => f,
             _ => return Err(PageError::Full),
         };
         wr_u16(self.buf, new_free, cell_len as u16);
@@ -616,7 +620,7 @@ impl<'a> PageMut<'a> {
         wr_u64(self.buf, new_free + 10, 0); // xmax: live
         wr_u64(self.buf, new_free + 18, 0); // next: chain ends
         self.buf[new_free + CELL_FIXED..new_free + cell_len].copy_from_slice(payload);
-        wr_u16(self.buf, slot_array_end, new_free as u16);
+        wr_u16(self.buf, SLOTS_BASE + 2 * idx, new_free as u16);
         wr_u16(self.buf, 6, new_free as u16);
         Ok(())
     }

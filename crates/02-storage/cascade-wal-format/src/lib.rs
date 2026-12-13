@@ -87,8 +87,8 @@ pub const TYPE_HEAP_STAMP_DELETER: u8 = 11;
 /// preserving the next word's lock flags. Payload
 /// `[segment u32][page_no u32][slot u16][next u64]`.
 pub const TYPE_HEAP_RELINK: u8 = 12;
-/// Type 13 (HEAP_PRUNE): prune verdicts, never a watermark " replay has
-/// no status table (heap "9, page D2). Payload per `encode_heap_prune`.
+/// Type 13 (HEAP_PRUNE): prune verdicts, never a watermark — replay has
+/// no status table (heap §9, page D2). Payload per `encode_heap_prune`.
 pub const TYPE_HEAP_PRUNE: u8 = 13;
 /// Type 14 (HEAP_SLOT_FREE): vacuum frees a slot after its index cleanup.
 /// Payload `[segment u32][page_no u32][slot u16]`.
@@ -158,7 +158,7 @@ pub enum WalRecord {
     /// §17 non-logged path (reserved).
     UnloggedMarker,
     /// Type 10 (HEAP_INSERT_V2, heap H8): the heap insert that names its
-    /// page and slot " replay reproduces the leader's layout exactly. The
+    /// page and slot — replay reproduces the leader's layout exactly. The
     /// cell is verbatim, as for type 5.
     HeapInsertV2 {
         xid: u64,
@@ -189,7 +189,7 @@ pub enum WalRecord {
         slot: u16,
         next: u64,
     },
-    /// Type 13 (HEAP_PRUNE): prune verdicts " free slots, redirect pairs
+    /// Type 13 (HEAP_PRUNE): prune verdicts — free slots, redirect pairs
     /// (root, newest surviving), chain relinks (slot, raw next word).
     HeapPrune {
         xid: u64,
@@ -964,6 +964,43 @@ mod tests {
             WalRecord::HlcHighWater { max_issued: 8 },
             WalRecord::BulkLoad,
             WalRecord::UnloggedMarker,
+            WalRecord::HeapInsertV2 {
+                xid: 9,
+                segment: SegmentId(2),
+                page_no: 3,
+                slot: 4,
+                cell: cascade_page::encode_cell(VersionWord::EMPTY, b"xyz").unwrap(),
+            },
+            WalRecord::HeapStampDeleter {
+                xid: 9,
+                segment: SegmentId(2),
+                page_no: 3,
+                slot: 4,
+                xmax: 5,
+                next_flags: 6,
+                clear_next: true,
+            },
+            WalRecord::HeapRelink {
+                xid: 9,
+                segment: SegmentId(2),
+                page_no: 3,
+                slot: 4,
+                next: 7,
+            },
+            WalRecord::HeapPrune {
+                xid: 9,
+                segment: SegmentId(2),
+                page_no: 3,
+                free: vec![1, 2],
+                redirects: vec![(0, 1)],
+                relink: vec![(4, 5)],
+            },
+            WalRecord::HeapSlotFree {
+                xid: 9,
+                segment: SegmentId(2),
+                page_no: 3,
+                slot: 4,
+            },
         ] {
             assert_eq!(encoded_len(&rec), encode(&rec, Lsn(0), 0).len());
         }
@@ -1150,6 +1187,53 @@ mod tests {
         records.push(WalRecord::HlcHighWater { max_issued: next() });
         records.push(WalRecord::BulkLoad);
         records.push(WalRecord::UnloggedMarker);
+        // The heap DML family: a sampled insert, the three fixed-size
+        // stamps, a fully populated prune, and a slot free.
+        for i in 0..4u64 {
+            let len = (next() % 96) as usize;
+            let cell = cascade_page::encode_cell(
+                VersionWord::uncommitted(TxnId(200 + i)),
+                &next().to_le_bytes().repeat(len / 8 + 1)[..len],
+            )
+            .expect("small cells fit");
+            records.push(WalRecord::HeapInsertV2 {
+                xid: 200 + i,
+                segment: SegmentId(next() as u32),
+                page_no: next() as u32,
+                slot: (next() % 4080) as u16,
+                cell,
+            });
+        }
+        records.push(WalRecord::HeapStampDeleter {
+            xid: next() % (1 << 63),
+            segment: SegmentId(next() as u32),
+            page_no: next() as u32,
+            slot: (next() % 4080) as u16,
+            xmax: next(),
+            next_flags: (next() % 8) as u16,
+            clear_next: next() % 2 == 0,
+        });
+        records.push(WalRecord::HeapRelink {
+            xid: next() % (1 << 63),
+            segment: SegmentId(next() as u32),
+            page_no: next() as u32,
+            slot: (next() % 4080) as u16,
+            next: next(),
+        });
+        records.push(WalRecord::HeapPrune {
+            xid: next() % (1 << 63),
+            segment: SegmentId(next() as u32),
+            page_no: next() as u32,
+            free: (0..(next() % 6)).map(|i| (i * 7) as u16).collect(),
+            redirects: (0..(next() % 4)).map(|i| (i as u16, (i * 3 + 1) as u16)).collect(),
+            relink: (0..(next() % 3)).map(|i| (i as u16, next())).collect(),
+        });
+        records.push(WalRecord::HeapSlotFree {
+            xid: next() % (1 << 63),
+            segment: SegmentId(next() as u32),
+            page_no: next() as u32,
+            slot: (next() % 4080) as u16,
+        });
 
         for rec in &records {
             let (lsn, epoch) = (Lsn(next()), next());
@@ -1163,13 +1247,13 @@ mod tests {
         }
     }
 
-    /// Header-xid law (F3): the txn-carrying types (1–5) stamp the
-    /// variant's xid; the no-txn families (6–9) stamp 0 — a decoder can
-    /// tell them apart from the header alone.
+    /// Header-xid law (F3): the txn-carrying types (1–5 and the heap DML
+    /// family 10–14) stamp the variant's xid; the no-txn families (6–9)
+    /// stamp 0 — a decoder can tell them apart from the header alone.
     #[test]
     fn header_xid_is_variant_xid_or_zero_for_no_txn_families() {
         let cell = cascade_page::encode_cell(VersionWord::EMPTY, b"c").expect("fits");
-        let cases: [(WalRecord, u64); 9] = [
+        let cases: [(WalRecord, u64); 14] = [
             (WalRecord::BeginTxn { xid: 7 }, 7),
             (
                 WalRecord::CommitTxn {
@@ -1185,6 +1269,58 @@ mod tests {
                     xid: 7,
                     segment: SegmentId(1),
                     cell: cell.clone(),
+                },
+                7,
+            ),
+            (
+                WalRecord::HeapInsertV2 {
+                    xid: 7,
+                    segment: SegmentId(1),
+                    page_no: 2,
+                    slot: 3,
+                    cell: cell.clone(),
+                },
+                7,
+            ),
+            (
+                WalRecord::HeapStampDeleter {
+                    xid: 7,
+                    segment: SegmentId(1),
+                    page_no: 2,
+                    slot: 3,
+                    xmax: 4,
+                    next_flags: 5,
+                    clear_next: false,
+                },
+                7,
+            ),
+            (
+                WalRecord::HeapRelink {
+                    xid: 7,
+                    segment: SegmentId(1),
+                    page_no: 2,
+                    slot: 3,
+                    next: 4,
+                },
+                7,
+            ),
+            (
+                WalRecord::HeapPrune {
+                    xid: 7,
+                    segment: SegmentId(1),
+                    page_no: 2,
+                    free: vec![3],
+                    redirects: vec![],
+                    relink: vec![],
+                },
+                7,
+            ),
+            (
+                WalRecord::HeapSlotFree {
+                    xid: 7,
+                    segment: SegmentId(1),
+                    page_no: 2,
+                    slot: 3,
                 },
                 7,
             ),

@@ -248,15 +248,18 @@ fn slot_states_parse_report_and_refuse_p01() {
     // Parse accepts markers; the states read back exactly as written.
     let view = PageView::parse(&buf).expect("markers parse");
     let states: Vec<(u16, SlotState)> = view.slots().collect();
+    // Slot 0's offset is pinned concretely: three 30-byte cells grow down
+    // from the tail, so slot 0 lives at 8192 - 30 = 8162. (The old form
+    // Live(x == Live(x).encode()) was a tautology — review round 1,
+    // finding 9.)
     assert_eq!(
         states,
         vec![
-            (0, SlotState::Live(states[0].1.encode())),
+            (0, SlotState::Live((PAGE_SIZE - 30) as u16)),
             (1, SlotState::Dead),
             (2, SlotState::Redirect(0)),
         ]
     );
-    assert!(states[0].1.encode() < SLOT_REDIRECT, "slot 0 stays a live offset");
 
     // The live cell reads through; each marker refuses by name — never a
     // marker word reinterpreted as an offset.
@@ -397,3 +400,86 @@ fn append_into_reuses_only_unused_slots_p04() {
         Err(PageError::Malformed("slot index out of range"))
     ));
 }
+
+/// cell() refuses an Unused slot too — the one marker arm P01's page does
+/// not carry (review round 1, finding 9).
+#[test]
+fn cell_refuses_an_unused_slot_p04() {
+    let mut buf = [0u8; PAGE_SIZE];
+    let mut page = PageMut::init(&mut buf);
+    let a = page.append_cell(VW::uncommitted(TxnId(1)), b"row").expect("fits");
+    buf[SLOTS_BASE + 2 * a as usize..SLOTS_BASE + 2 * a as usize + 2]
+        .copy_from_slice(&SLOT_UNUSED.to_le_bytes());
+    let view = PageView::parse(&buf).expect("parses");
+    assert!(matches!(
+        view.cell(a as usize),
+        Err(PageError::SlotNotLive { state: SlotState::Unused, .. })
+    ));
+}
+
+/// The append_into boundary law (review round 1, finding 1): the reused
+/// cell must start at or after the slot ARRAY's end, not slot `idx`'s own
+/// entry — otherwise a non-final Unused slot on a nearly-full page takes
+/// the cell inside the array and the page stops parsing. The hostile
+/// state is legal and reachable (it is a post-prune shape, Task 3's
+/// output): slot entries 32..58, free_offset 60, live cells at the tail,
+/// slot 0 Unused. 26 bytes fit by width arithmetic (60 - 26 = 34) but the
+/// true bound is 58 — Full, page untouched.
+#[test]
+fn append_into_never_writes_inside_the_slot_array() {
+    let mut buf = [0u8; PAGE_SIZE];
+    let mut page = PageMut::init(&mut buf);
+    for i in 0..13u64 {
+        page.append_cell(VW::uncommitted(TxnId(1_000 + i)), &[b'r'; 4][..])
+            .expect("fits");
+    }
+    // Post-prune surgery: slot 0 released (Unused), the cell region's
+    // floor moved to one byte past slot 12's entry — the two free bytes
+    // a nearly-compacted page carries. Live cells (slots 1..12) sit at
+    // the tail, far above free_offset, so the image stays parse-legal.
+    let array_end = SLOTS_BASE + 2 * 13;
+    buf[SLOTS_BASE..SLOTS_BASE + 2].copy_from_slice(&SLOT_UNUSED.to_le_bytes());
+    buf[6..8].copy_from_slice(&((array_end + 2) as u16).to_le_bytes());
+    let snapshot = buf;
+
+    let mut page = PageMut::wrap(&mut buf).expect("the post-prune shape parses");
+    // A 30-byte cell (26 + 4) "fits" the free_bytes=2 window by no
+    // arithmetic — it needs the WIDTH check to refuse... it does not have
+    // the width: 26 fixed + 4 payload = 30 > 2 free bytes, so Full fires
+    // on width. For the BOUND to be the discriminator the cell must fit
+    // by width and fail by bound: shrink free_offset further is
+    // impossible (it is already at its floor); instead free the width by
+    // using the dead slot 0 cell region: free_offset 60 admits a cell
+    // down to 34 with the old buggy bound (34 >= slot 0's entry at 32).
+    // A cell of exactly 26 bytes total (empty payload): 60 - 26 = 34.
+    // Old bound: 34 >= 32 -> lands INSIDE the array (34 < 58). True
+    // bound: 34 < 58 -> Full. Empty payload it is.
+    assert!(matches!(
+        page.append_into(0, VW::uncommitted(TxnId(99)), b""),
+        Err(PageError::Full)
+    ));
+    assert_eq!(buf, snapshot, "the refusal leaves the image untouched");
+    assert!(PageView::parse(&buf).is_ok(), "the page still parses");
+
+    // The same page accepts the reuse the moment free_offset clears the
+    // array by a whole cell: move the floor to array_end + 26 and the
+    // empty-payload cell lands exactly on the bound.
+    let mut buf = snapshot;
+    buf[6..8].copy_from_slice(&(array_end as u16).to_le_bytes());
+    buf[6..8].copy_from_slice(&((array_end + 26) as u16).to_le_bytes());
+    let mut page = PageMut::wrap(&mut buf).expect("parses");
+    page.append_into(0, VW::uncommitted(TxnId(99)), b"").expect("fits at the bound");
+    let view = page.view().expect("parses after the fit");
+    assert_eq!(view.cell(0).expect("cell").payload, b"");
+
+    // Width still refuses first when there is no room at all: a 30-byte
+    // cell against 26 free bytes.
+    let mut buf = snapshot;
+    buf[6..8].copy_from_slice(&((array_end + 26) as u16).to_le_bytes());
+    let mut page = PageMut::wrap(&mut buf).expect("parses");
+    assert!(matches!(
+        page.append_into(0, VW::uncommitted(TxnId(99)), &[b'x'; 4][..]),
+        Err(PageError::Full)
+    ));
+}
+

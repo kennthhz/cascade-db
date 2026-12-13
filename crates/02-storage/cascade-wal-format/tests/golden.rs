@@ -136,7 +136,7 @@ fn group_end_rides_exactly_the_flagged_records() {
 
 use cascade_types::SegmentId;
 
-/// F01a " HEAP_INSERT_V2's header fields are pinned: segment, page, slot
+/// F01a — HEAP_INSERT_V2's header fields are pinned: segment, page, slot
 /// in the payload's first ten bytes, the cell verbatim after them.
 #[test]
 fn heap_insert_v2_bytes_are_pinned() {
@@ -157,7 +157,7 @@ fn heap_insert_v2_bytes_are_pinned() {
     assert_eq!(&bytes[HEADER_LEN + 10..HEADER_LEN + 13], &cell[..], "cell verbatim");
 }
 
-/// F01b " HEAP_STAMP_DELETER's payload is pinned: 21 bytes (segment, page,
+/// F01b — HEAP_STAMP_DELETER's payload is pinned: 21 bytes (segment, page,
 /// slot, deleter word, next-flags, clear byte).
 #[test]
 fn heap_stamp_deleter_bytes_are_pinned() {
@@ -184,7 +184,10 @@ fn heap_stamp_deleter_bytes_are_pinned() {
     assert_eq!(bytes[HEADER_LEN + 20], 1, "clear_next");
 }
 
-/// F01c " HEAP_RELINK's payload is pinned: 18 bytes, pointer word last.
+/// F01c — HEAP_RELINK's payload is pinned: 18 bytes, every field's
+/// position pinned (segment, page, slot, then the pointer word last —
+/// review round 1, finding 3: a field reorder that kept the total and the
+/// next word's offset would otherwise land undetected).
 #[test]
 fn heap_relink_bytes_are_pinned() {
     let rec = WalRecord::HeapRelink {
@@ -197,10 +200,13 @@ fn heap_relink_bytes_are_pinned() {
     let bytes = encode(&rec, Lsn(0x60), 1);
     assert_eq!(bytes.len(), HEADER_LEN + 18 + CRC_LEN);
     assert_eq!(bytes[8], 12, "type byte");
+    assert_eq!(&bytes[HEADER_LEN..HEADER_LEN + 4], &1u32.to_le_bytes(), "segment");
+    assert_eq!(&bytes[HEADER_LEN + 4..HEADER_LEN + 8], &5u32.to_le_bytes(), "page");
+    assert_eq!(&bytes[HEADER_LEN + 8..HEADER_LEN + 10], &3u16.to_le_bytes(), "slot");
     assert_eq!(&bytes[HEADER_LEN + 10..HEADER_LEN + 18], &0x0004_0000_0007u64.to_le_bytes());
 }
 
-/// F01d " HEAP_SLOT_FREE's payload is pinned: 10 bytes.
+/// F01d — HEAP_SLOT_FREE's payload is pinned: 10 bytes.
 #[test]
 fn heap_slot_free_bytes_are_pinned() {
     let rec = WalRecord::HeapSlotFree {
@@ -217,7 +223,7 @@ fn heap_slot_free_bytes_are_pinned() {
     assert_eq!(&bytes[HEADER_LEN + 8..HEADER_LEN + 10], &3u16.to_le_bytes(), "slot");
 }
 
-/// F02 " round trip: every new type decodes to the record that encoded it.
+/// F02 — round trip: every new type decodes to the record that encoded it.
 #[test]
 fn heap_dml_records_round_trip() {
     let records = vec![
@@ -267,7 +273,7 @@ fn heap_dml_records_round_trip() {
     }
 }
 
-/// F02b " HEAP_PRUNE's list arithmetic: the counts must add up exactly to
+/// F02b — HEAP_PRUNE's list arithmetic: the counts must add up exactly to
 /// the payload, and the walker refuses a torn record.
 #[test]
 fn heap_prune_payload_layout_is_pinned() {
@@ -283,6 +289,10 @@ fn heap_prune_payload_layout_is_pinned() {
     // Payload = segment+page (8) + 3 counts (12) + 3 slots (6)
     //            + 1 pair (4) = 30; total = 36 + 30 + 4.
     assert_eq!(bytes.len(), HEADER_LEN + 30 + CRC_LEN);
+    // The page identity leads the payload (pinned since review round 1,
+    // finding 3: the counts' offsets say nothing about these bytes).
+    assert_eq!(&bytes[HEADER_LEN..HEADER_LEN + 4], &1u32.to_le_bytes(), "segment");
+    assert_eq!(&bytes[HEADER_LEN + 4..HEADER_LEN + 8], &5u32.to_le_bytes(), "page");
     // The counts, in order: free at +8, redirects at +18 (after the three
     // 2-byte free entries), relink at +22 (after the one 4-byte pair).
     assert_eq!(&bytes[HEADER_LEN + 8..HEADER_LEN + 12], &3u32.to_le_bytes());
@@ -294,41 +304,118 @@ fn heap_prune_payload_layout_is_pinned() {
     assert_eq!(&bytes[HEADER_LEN + 22..HEADER_LEN + 26], &[0, 0, 2, 0][..]);
 }
 
-/// F03 " damage: a torn record, a bad CRC, and an unknown type byte each
-/// refuse " for the new family exactly as for the old.
+/// F03 — damage, for EVERY new type one at a time (review round 1,
+/// finding 2): a torn record, a bad CRC, and a CRC-valid unknown type byte
+/// each refuse. The frame damages are frame-generic, but the design's F03
+/// row says "each type" — so the loop runs the family, not one witness.
 #[test]
 fn heap_dml_damage_refuses() {
-    let rec = WalRecord::HeapRelink {
+    let records = vec![
+        WalRecord::HeapInsertV2 {
+            xid: 7,
+            segment: SegmentId(1),
+            page_no: 5,
+            slot: 3,
+            cell: b"xy".to_vec(),
+        },
+        WalRecord::HeapStampDeleter {
+            xid: 7,
+            segment: SegmentId(1),
+            page_no: 5,
+            slot: 3,
+            xmax: 0x42,
+            next_flags: 1,
+            clear_next: false,
+        },
+        WalRecord::HeapRelink {
+            xid: 7,
+            segment: SegmentId(1),
+            page_no: 5,
+            slot: 3,
+            next: 0x42,
+        },
+        WalRecord::HeapPrune {
+            xid: 7,
+            segment: SegmentId(1),
+            page_no: 5,
+            free: vec![1],
+            redirects: vec![(0, 1)],
+            relink: vec![],
+        },
+        WalRecord::HeapSlotFree {
+            xid: 7,
+            segment: SegmentId(1),
+            page_no: 5,
+            slot: 3,
+        },
+    ];
+    for rec in &records {
+        let bytes = encode(rec, Lsn(0x100), 1);
+        // Torn: truncated mid-payload.
+        assert!(
+            decode(&bytes[..bytes.len() - 2]).is_err(),
+            "{rec:?}: a torn record refuses"
+        );
+        // The walker names the truncation.
+        assert!(
+            matches!(walk(&bytes[..bytes.len() - 2]), Err(WalkError::Truncated)),
+            "{rec:?}: the walker names the truncation"
+        );
+        // Bad CRC: flip one byte.
+        let mut bad = bytes.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        assert!(decode(&bad).is_err(), "{rec:?}: a bad CRC refuses");
+        // Unknown type: an unallocated byte in the family (15). The CRC
+        // covers the type byte, so the damaged record must be re-stamped
+        // to reach the type dispatch — what this isolates is the refusal
+        // being *named*, not the CRC catching the flip.
+        let mut unknown = bytes.clone();
+        unknown[8] = 15;
+        let n = unknown.len();
+        let crc = crc32fast::hash(&unknown[..n - CRC_LEN]);
+        unknown[n - CRC_LEN..].copy_from_slice(&crc.to_le_bytes());
+        assert!(
+            matches!(decode(&unknown), Err(DecodeError::UnknownRecordType(15))),
+            "{rec:?}: an unknown type refuses, named"
+        );
+    }
+}
+
+/// A CRC-valid HEAP_PRUNE whose counts disagree with its payload refuses
+/// (review round 1, finding 2): the exact-end check on the relink list is
+/// what makes verdict-dropping impossible — the discriminator is a record
+/// whose counts all read zero while ten verdict bytes trail. Weaken the
+/// check from `!=` to `>` and this test fails: the trailing relink entry
+/// would be silently dropped from a buggy encoder's prune instead of
+/// refusing.
+#[test]
+fn a_prune_whose_counts_disagree_with_its_payload_refuses() {
+    // Encode a real prune with one relink entry (payload 8 + 12 + 10 = 30),
+    // then set its relink_count field to zero and re-stamp the CRC: a
+    // CRC-valid record claiming empty lists while carrying an entry.
+    let rec = WalRecord::HeapPrune {
         xid: 7,
         segment: SegmentId(1),
         page_no: 5,
-        slot: 3,
-        next: 0x42,
+        free: vec![],
+        redirects: vec![],
+        relink: vec![(3, 0xAB)],
     };
-    let bytes = encode(&rec, Lsn(0x100), 1);
-    // Torn: truncated mid-payload.
-    assert!(decode(&bytes[..bytes.len() - 2]).is_err(), "a torn record refuses");
-    // The walker names the truncation.
-    assert!(matches!(
-        walk(&bytes[..bytes.len() - 2]),
-        Err(WalkError::Truncated)
-    ));
-    // Bad CRC: flip one byte.
-    let mut bad = bytes.clone();
-    let last = bad.len() - 1;
-    bad[last] ^= 0xFF;
-    assert!(decode(&bad).is_err());
-    // Unknown type: an unallocated byte in the family (15). The CRC covers
-    // the type byte, so the damaged record must be re-stamped to reach the
-    // type dispatch " what this isolates is the refusal being *named*,
-    // not the CRC catching the flip.
-    let mut unknown = bytes.clone();
-    unknown[8] = 15;
-    let n = unknown.len();
-    let crc = crc32fast::hash(&unknown[..n - CRC_LEN]);
-    unknown[n - CRC_LEN..].copy_from_slice(&crc.to_le_bytes());
-    assert!(matches!(
-        decode(&unknown),
-        Err(DecodeError::UnknownRecordType(15))
-    ));
+    let mut bytes = encode(&rec, Lsn(0x100), 1);
+    assert_eq!(bytes.len(), HEADER_LEN + 30 + CRC_LEN, "test sanity");
+    // relink_count sits at payload +16..+20 (after segment, page, and the
+    // three counts; free and redirects are empty here).
+    let lc = HEADER_LEN + 16;
+    assert_eq!(&bytes[lc..lc + 4], &1u32.to_le_bytes(), "test sanity: count is 1");
+    bytes[lc..lc + 4].copy_from_slice(&0u32.to_le_bytes());
+    let n = bytes.len();
+    let crc = crc32fast::hash(&bytes[..n - CRC_LEN]);
+    bytes[n - CRC_LEN..].copy_from_slice(&crc.to_le_bytes());
+    // The counts say "nothing follows"; ten bytes do. Refuse — never a
+    // prune that quietly lost a relink.
+    assert!(
+        matches!(decode(&bytes), Err(DecodeError::Corruption)),
+        "counts that disagree with the payload are corruption"
+    );
 }
