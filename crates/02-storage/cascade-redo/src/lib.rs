@@ -67,9 +67,10 @@
 //!   change it never applied.
 
 use cascade_page::{
-    parse_cell, is_initialized, PageError, PageMut, PageView, CELL_FIXED, HEADER_LEN, SLOTS_BASE,
+    parse_cell, redo, is_initialized, NextWord, PageError, PageMut, PageView, PrunePlan,
+    CELL_FIXED, HEADER_LEN, NEXT_HEAP_ONLY, SLOTS_BASE,
 };
-use cascade_types::{Lsn, PageNo, PAGE_SIZE};
+use cascade_types::{Lsn, PageNo, VersionWord, PAGE_SIZE};
 use cascade_wal_format::{encoded_len, WalRecord};
 use thiserror::Error;
 
@@ -98,6 +99,13 @@ pub enum RedoError {
     /// their features do).
     #[error("no apply for this record family yet: {0}")]
     UnsupportedRecord(&'static str),
+    /// A CRC-valid record that contradicts itself — only a buggy encoder
+    /// produces one. The HEAP_ONLY-cross-page case lands here: HOT never
+    /// crosses a page (heap design law 1; PG asserts the same at redo,
+    /// `heapam_xlog.c:717-721`), so a relink carrying HEAP_ONLY while
+    /// naming another page is damage at its own LSN.
+    #[error("redo record contradicts itself: {0}")]
+    SelfContradiction(&'static str),
 }
 
 /// What one [`apply_record`] call did.
@@ -211,18 +219,108 @@ pub fn apply_record(
         WalRecord::UnloggedMarker => Err(RedoError::UnsupportedRecord(
             "UnloggedMarker (type 9): no page apply exists until its payload shape does",
         )),
-        // The heap DML family (types 10-14) is logged end to end but its
-        // page-level replay lands with the heap-dml redo slice (heap-dml
-        // design Tasks 3-4). Like BulkLoad, guessing that these touch
-        // nothing would let a store advance past a page change it never
-        // applied — loud refusal until the apply exists.
-        WalRecord::HeapInsertV2 { .. }
-        | WalRecord::HeapStampDeleter { .. }
-        | WalRecord::HeapRelink { .. }
-        | WalRecord::HeapPrune { .. }
-        | WalRecord::HeapSlotFree { .. } => Err(RedoError::UnsupportedRecord(
-            "heap DML (types 10-14): page-level replay lands with the heap-dml redo slice",
-        )),
+        // ---- The heap DML family (types 10-14), heap-dml design §7 ----
+        // Each dispatches to cascade-page's redo primitives (page design
+        // D4): replay is pure application of the words and verdicts the
+        // record carries. S17's page-LSN law gates every arm exactly as
+        // for type 5; the page LSN is stamped to each record's end.
+        WalRecord::HeapInsertV2 { cell, slot, .. } => {
+            if start.0 < rd_u64(page, 8) {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            // Structural validation is parse_cell's; the u16 ceiling is
+            // the producer's gate — the loud backstop as for type 5.
+            let parsed = parse_cell(cell).map_err(|_| RedoError::CorruptCell)?;
+            let _ = parsed; // the primitive re-derives it from the bytes
+            if cell.len() > MAX_CELL_LEN {
+                return Err(RedoError::Unplaceable(cell.len()));
+            }
+            match redo::apply_heap_insert_v2(page, *slot, cell) {
+                // Full surfaces only from the FRESH-append path (the
+                // primitive maps a reuse-path shortfall to Malformed —
+                // the leader's page had the room; a replay that finds
+                // none has diverged). Fresh-append Full = the page is as
+                // full as the format allows: the caller spills, as for
+                // type 5.
+                Err(PageError::Full) => return Ok(ApplyOutcome::SpillRequired),
+                Err(e) => return Err(RedoError::Page(e)),
+                Ok(()) => {}
+            }
+            let end = Lsn(start.0 + encoded_len(rec) as u64);
+            PageMut::wrap(page)?.set_page_lsn(end.0);
+            Ok(ApplyOutcome::Applied { end })
+        }
+        WalRecord::HeapStampDeleter {
+            slot,
+            xmax,
+            next_flags,
+            clear_next,
+            ..
+        } => {
+            if start.0 < rd_u64(page, 8) {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            redo::apply_stamp_deleter(page, *slot, VersionWord::from_raw(*xmax), *next_flags, *clear_next)?;
+            let end = Lsn(start.0 + encoded_len(rec) as u64);
+            PageMut::wrap(page)?.set_page_lsn(end.0);
+            Ok(ApplyOutcome::Applied { end })
+        }
+        WalRecord::HeapRelink {
+            page_no,
+            slot,
+            next,
+            ..
+        } => {
+            if start.0 < rd_u64(page, 8) {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            // A HEAP_ONLY link names a same-page HOT successor; one that
+            // names another page is a self-contradictory record (heap
+            // design law 1). Refused before any byte moves.
+            let link = NextWord::from_raw(*next);
+            if link.flags() & NEXT_HEAP_ONLY != 0 && link.page_no() != *page_no {
+                return Err(RedoError::SelfContradiction(
+                    "HEAP_ONLY relink names another page (HOT is never cross-page)",
+                ));
+            }
+            redo::apply_relink(page, *slot, link)?;
+            let end = Lsn(start.0 + encoded_len(rec) as u64);
+            PageMut::wrap(page)?.set_page_lsn(end.0);
+            Ok(ApplyOutcome::Applied { end })
+        }
+        WalRecord::HeapPrune {
+            free,
+            redirects,
+            relink,
+            ..
+        } => {
+            if start.0 < rd_u64(page, 8) {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            // The verdict lists ARE the plan (D2: replay never
+            // re-derives); decode and apply atomically.
+            let plan = PrunePlan {
+                free: free.clone(),
+                redirects: redirects.clone(),
+                relink: relink
+                    .iter()
+                    .map(|&(slot, word)| (slot, NextWord::from_raw(word)))
+                    .collect(),
+            };
+            redo::apply_prune(page, &plan)?;
+            let end = Lsn(start.0 + encoded_len(rec) as u64);
+            PageMut::wrap(page)?.set_page_lsn(end.0);
+            Ok(ApplyOutcome::Applied { end })
+        }
+        WalRecord::HeapSlotFree { slot, .. } => {
+            if start.0 < rd_u64(page, 8) {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            redo::apply_slot_free(page, *slot)?;
+            let end = Lsn(start.0 + encoded_len(rec) as u64);
+            PageMut::wrap(page)?.set_page_lsn(end.0);
+            Ok(ApplyOutcome::Applied { end })
+        }
     }
 }
 
@@ -767,4 +865,222 @@ mod tests {
         assert_eq!(c.next, NextWord::NONE);
         assert_eq!(c.payload, b"payload bytes");
     }
+
+    // ---- Heap-dml Tasks 4: records 10-14 (R01-R03) ----
+
+    fn insert_v2(xid: u64, page_no: u32, slot: u16, payload: &[u8]) -> WalRecord {
+        WalRecord::HeapInsertV2 {
+            xid,
+            segment: cascade_types::SegmentId(1),
+            page_no,
+            slot,
+            cell: cell(xid, payload),
+        }
+    }
+
+    fn stamp(xid: u64, page_no: u32, slot: u16, xmax: u64, clear: bool) -> WalRecord {
+        WalRecord::HeapStampDeleter {
+            xid,
+            segment: cascade_types::SegmentId(1),
+            page_no,
+            slot,
+            xmax,
+            next_flags: 0,
+            clear_next: clear,
+        }
+    }
+
+    fn relink(xid: u64, page_no: u32, slot: u16, next: u64) -> WalRecord {
+        WalRecord::HeapRelink {
+            xid,
+            segment: cascade_types::SegmentId(1),
+            page_no,
+            slot,
+            next,
+        }
+    }
+
+    fn slot_free(xid: u64, page_no: u32, slot: u16) -> WalRecord {
+        WalRecord::HeapSlotFree {
+            xid,
+            segment: cascade_types::SegmentId(1),
+            page_no,
+            slot,
+        }
+    }
+
+    /// R01 — the S17 law for every new type: a record below the page LSN
+    /// is Skipped with the image untouched; at or above it, Applied with
+    /// the page LSN stamped to the record's end.
+    #[test]
+    fn heap_dml_records_skip_and_apply_by_page_lsn_r01() {
+        // One base page per type: seeded with a type-5 insert so every
+        // new record has a live cell to work on, page LSN = base_end.
+        let seeded = |mark_dead: bool| -> [u8; PAGE_SIZE] {
+            let mut img = [0u8; PAGE_SIZE];
+            let base = ins(1, b"seed");
+            apply_record(&mut img, &base, Lsn(0)).expect("seed applies");
+            if mark_dead {
+                // The slot-free record needs a Dead slot: vacuum's
+                // pre-state, poked after the seed.
+                img[cascade_page::SLOTS_BASE..cascade_page::SLOTS_BASE + 2]
+                    .copy_from_slice(&cascade_page::SLOT_DEAD.to_le_bytes());
+            }
+            img
+        };
+        let family: Vec<(WalRecord, bool)> = vec![
+            (insert_v2(2, 1, 1, b"new"), false), // fresh append on slot 1
+            (stamp(2, 1, 0, VersionWord::uncommitted(TxnId(9)).0, false), false),
+            (relink(2, 1, 0, NextWord::chain(1, 1, cascade_page::NEXT_HEAP_ONLY).0), false),
+            (
+                WalRecord::HeapPrune {
+                    xid: 2,
+                    segment: cascade_types::SegmentId(1),
+                    page_no: 1,
+                    free: vec![],
+                    redirects: vec![],
+                    relink: vec![],
+                },
+                false,
+            ),
+            (slot_free(2, 1, 0), true), // the seed's slot poked Dead
+        ];
+        for (rec, mark_dead) in family {
+            let mut img = seeded(mark_dead);
+            let base_end = rd_u64(&img, 8);
+            assert!(base_end > 0, "seed stamped a page LSN");
+            let snapshot = img;
+            // Below: skipped, untouched.
+            let below = apply_record(&mut img, &rec, Lsn(base_end - 1)).expect("no error");
+            assert_eq!(below, ApplyOutcome::Skipped, "{rec:?}: below the page LSN skips");
+            assert_eq!(img, snapshot, "{rec:?}: a skipped record leaves no bytes");
+            // At: applied, page LSN stamped to the record's end.
+            let end = Lsn(base_end + encoded_len(&rec) as u64);
+            let at = apply_record(&mut img, &rec, Lsn(base_end)).expect("no error");
+            assert_eq!(at, ApplyOutcome::Applied { end }, "{rec:?}: at the page LSN applies");
+            assert_eq!(rd_u64(&img, 8), end.0, "{rec:?}: the page LSN is the record's end");
+        }
+    }
+
+    /// R02 — record 10's placement laws: a fresh page initializes, a
+    /// fresh slot appends, an Unused slot reuses, a Live slot refuses,
+    /// and a slot beyond slot_count refuses at any fullness.
+    #[test]
+    fn insert_v2_placements_r02() {
+        // Fresh page, slot 0: initializes (D8) and applies.
+        let mut img = [0u8; PAGE_SIZE];
+        let out = apply_record(&mut img, &insert_v2(3, 1, 0, b"one"), Lsn(0x1000)).expect("applies");
+        assert!(matches!(out, ApplyOutcome::Applied { .. }));
+        assert_eq!(PageView::parse(&img).expect("parses").slot_count(), 1);
+        // Fresh slot 1 appends.
+        apply_record(&mut img, &insert_v2(3, 1, 1, b"two"), Lsn(0x2000)).expect("appends");
+        assert_eq!(PageView::parse(&img).expect("parses").slot_count(), 2);
+        // Beyond slot_count refuses (any fullness).
+        let snapshot = img;
+        assert!(matches!(
+            apply_record(&mut img, &insert_v2(3, 1, 9, b"x"), Lsn(0x3000)),
+            Err(RedoError::Page(PageError::Malformed(
+                "insert names a slot beyond slot_count (any fullness)"
+            )))
+        ));
+        assert_eq!(img, snapshot, "the refusal writes nothing");
+        // A Live slot refuses reuse.
+        assert!(matches!(
+            apply_record(&mut img, &insert_v2(3, 1, 0, b"x"), Lsn(0x3000)),
+            Err(RedoError::Page(PageError::SlotNotFree { .. }))
+        ));
+        // A marked-Unused slot reuses without growth.
+        img[cascade_page::SLOTS_BASE..cascade_page::SLOTS_BASE + 2]
+            .copy_from_slice(&cascade_page::SLOT_UNUSED.to_le_bytes());
+        let count = PageView::parse(&img).expect("parses").slot_count();
+        apply_record(&mut img, &insert_v2(3, 1, 0, b"re"), Lsn(0x4000)).expect("reuses");
+        assert_eq!(PageView::parse(&img).expect("parses").slot_count(), count);
+    }
+
+    /// R03 — the cross-page update group (11, 12 on the old page; 10 on
+    /// the new page) composes byte-identically from a cold replay, is
+    /// idempotent by LSN on a second pass, and the HEAP_ONLY cross-page
+    /// relink refuses as a self-contradiction.
+    #[test]
+    fn the_cross_page_group_replays_and_is_idempotent_r03() {
+        // LSN gaps of 0x1000: wider than any record here, so no member
+        // accidentally sits below the page LSN the previous one stamped.
+        let group = vec![
+            (ins(5, b"v1"), Lsn(0x1000)), // page A: seed the chain root
+            // Page A, slot 0: the deleter stamp, then the relink to page 7.
+            (stamp(5, 1, 0, VersionWord::uncommitted(TxnId(9)).0, false), Lsn(0x2000)),
+            // A CROSS-PAGE link carries NO HEAP_ONLY (law 1: set iff the
+            // link stays on the page) — the refusal below proves the law.
+            (relink(5, 1, 0, NextWord::chain(7, 0, 0).0), Lsn(0x3000)),
+            // Page B (fresh): the new version.
+            (insert_v2(5, 7, 0, b"v2"), Lsn(0x1000)),
+        ];
+        let mut a = [0u8; PAGE_SIZE];
+        let mut b = [0u8; PAGE_SIZE];
+        for (rec, start) in &group {
+            let page = match rec {
+                WalRecord::HeapInsert { .. } | WalRecord::HeapStampDeleter { .. }
+                | WalRecord::HeapRelink { .. } => &mut a,
+                // The insert names page 7; the group's last record lands there.
+                WalRecord::HeapInsertV2 { .. } => &mut b,
+                _ => unreachable!(),
+            };
+            apply_record(page, rec, *start).expect("group applies");
+        }
+        // Page A: the root stamped and relinked; page LSN = the relink's end.
+        let va = PageView::parse(&a).expect("A parses");
+        let root = va.cell(0).expect("root cell");
+        assert_eq!(root.xmax, VersionWord::uncommitted(TxnId(9)));
+        assert_eq!(root.next.page_no(), 7);
+        assert_eq!(root.next.slot(), 0);
+        assert!(
+            root.next.flags() & cascade_page::NEXT_HEAP_ONLY == 0,
+            "a cross-page link never carries HEAP_ONLY"
+        );
+        let relink_end = 0x3000u64 + encoded_len(&group[2].0) as u64;
+        assert_eq!(va.page_lsn(), relink_end);
+        // Page B: one cell, page LSN = the insert's end.
+        let vb = PageView::parse(&b).expect("B parses");
+        assert_eq!(vb.slot_count(), 1);
+        assert_eq!(vb.cell(0).expect("cell").payload, b"v2");
+        assert_eq!(vb.page_lsn(), 0x1000u64 + encoded_len(&group[3].0) as u64);
+        // Cold replay from scratch: byte-identical images.
+        let mut a2 = [0u8; PAGE_SIZE];
+        let mut b2 = [0u8; PAGE_SIZE];
+        for (rec, start) in &group {
+            let page = match rec {
+                WalRecord::HeapInsertV2 { .. } => &mut b2,
+                _ => &mut a2,
+            };
+            apply_record(page, rec, *start).expect("replay applies");
+        }
+        assert_eq!(a, a2, "page A replays byte-identically");
+        assert_eq!(b, b2, "page B replays byte-identically");
+        // A second pass at the same starts is all Skipped (S17).
+        for (rec, start) in &group {
+            let page = match rec {
+                WalRecord::HeapInsertV2 { .. } => &mut b,
+                _ => &mut a,
+            };
+            let out = apply_record(page, rec, *start).expect("no error");
+            assert_eq!(out, ApplyOutcome::Skipped, "{rec:?}: already applied");
+        }
+        assert_eq!(a, a2, "the skipped pass wrote nothing to A");
+        assert_eq!(b, b2, "the skipped pass wrote nothing to B");
+        // The self-contradiction: HEAP_ONLY set, pointer to another page.
+        let mut a3 = a;
+        let bad = relink(
+            5,
+            7,
+            0,
+            NextWord::chain(9, 0, cascade_page::NEXT_HEAP_ONLY).0,
+        );
+        assert!(matches!(
+            apply_record(&mut a3, &bad, Lsn(0x9000)),
+            Err(RedoError::SelfContradiction(
+                "HEAP_ONLY relink names another page (HOT is never cross-page)"
+            ))
+        ));
+    }
+
 }

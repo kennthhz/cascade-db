@@ -177,7 +177,11 @@ fn redo_error(e: RedoError, scope: ScopeId, at: Lsn, page: PageKey) -> StoreErro
     match e {
         // The record passed its CRC but does not hold a page-format cell:
         // only a buggy encoder produces that, and it is damage at `at`.
-        RedoError::CorruptCell | RedoError::Unplaceable(_) => StoreError::Corruption {
+        // The same for a record that contradicts itself (the HEAP_ONLY
+        // cross-page relink): damage at its own LSN, ingest stops there.
+        RedoError::CorruptCell
+        | RedoError::Unplaceable(_)
+        | RedoError::SelfContradiction(_) => StoreError::Corruption {
             what: CorruptionSite::LogFrame { scope, at },
         },
         RedoError::Page(_) => StoreError::Corruption {
