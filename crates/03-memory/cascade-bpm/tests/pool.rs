@@ -54,10 +54,20 @@ struct Rig {
 
 impl Rig {
     fn with_frames(max_frames: u32) -> Arc<Rig> {
-        Self::build(max_frames, None)
+        Self::with_frames_role(max_frames, true)
+    }
+
+    /// `leader = false` builds a follower pool: its `TooOld` misses are
+    /// final (a retry would hand it a page newer than its snapshot).
+    fn with_frames_role(max_frames: u32, leader: bool) -> Arc<Rig> {
+        Self::build_role(max_frames, None, leader)
     }
 
     fn build(max_frames: u32, numa: Option<u32>) -> Arc<Rig> {
+        Self::build_role(max_frames, numa, true)
+    }
+
+    fn build_role(max_frames: u32, numa: Option<u32>, leader: bool) -> Arc<Rig> {
         let log = Arc::new(MemLogStore::new());
         let span = cascade_telemetry::Span::noop();
         let ctx = test_ctx(&span, 7);
@@ -78,6 +88,7 @@ impl Rig {
                 max_frames,
                 cores_on_numa: 1,
                 numa,
+                leader,
             },
             PerDbAccounting::default(),
             Arc::clone(&durable) as Arc<dyn cascade_storage_api::DurableLsn>,
@@ -981,6 +992,46 @@ fn a_too_old_from_a_concurrent_fold_is_retried_once() {
     assert_eq!(guard[0], 0x64, "the retried read serves the seeded page");
     assert_eq!(wrapper.calls.load(Ordering::Relaxed), 2, "exactly one retry");
     drop(guard);
+}
+
+/// A follower pool must NOT retry a `TooOld` miss at the fresh durable
+/// LSN: the retry would hand it a page NEWER than its snapshot, which is
+/// what the page store's read floor exists to prevent. Both miss paths
+/// (`page`, `page_exclusive`) propagate the error after exactly one call
+/// to the source. The leader's retry-once is pinned by
+/// `a_too_old_from_a_concurrent_fold_is_retried_once`.
+#[test]
+fn a_follower_pool_never_retries_a_too_old_miss() {
+    let t = Rig::with_frames_role(4, false);
+    let stamp = t.seed(0, &[0x64]);
+    t.durable_to(stamp);
+    let wrapper = TooOldFirst {
+        inner: Arc::clone(&t.pages),
+        remaining: StdAtomicU32::new(1),
+        calls: StdAtomicU32::new(0),
+    };
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+    let page = t.page(0);
+
+    match block_on(t.bpm.page(&wrapper, &ctx, SCOPE, page)) {
+        Err(BpmError::Storage(StoreError::TooOld { .. })) => {}
+        Err(_) => panic!("expected TooOld to propagate"),
+        Ok(_) => panic!("a follower's TooOld miss must not retry into a newer page"),
+    }
+    assert_eq!(wrapper.calls.load(Ordering::Relaxed), 1, "no retry on a follower");
+
+    let wrapper = TooOldFirst {
+        inner: Arc::clone(&t.pages),
+        remaining: StdAtomicU32::new(1),
+        calls: StdAtomicU32::new(0),
+    };
+    match block_on(t.bpm.page_exclusive(&wrapper, &ctx, SCOPE, page)) {
+        Err(BpmError::Storage(StoreError::TooOld { .. })) => {}
+        Err(_) => panic!("expected TooOld to propagate"),
+        Ok(_) => panic!("a follower's TooOld miss must not retry into a newer page"),
+    }
+    assert_eq!(wrapper.calls.load(Ordering::Relaxed), 1, "no retry on a follower");
 }
 
 /// A persistent `TooOld` is the source's honest refusal (it outlives the

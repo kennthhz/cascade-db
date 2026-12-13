@@ -276,6 +276,13 @@ pub struct BpmConfig {
     pub max_frames: u32,
     pub cores_on_numa: usize,
     pub numa: Option<u32>,
+    /// Leader pools may retry a `TooOld` miss at the freshly read durable
+    /// LSN (a leader's pool never evicts a page whose changes are not
+    /// durable, "12.5, so the current durable LSN is always a legal read
+    /// point for it). A follower must NOT: retrying would hand it a page
+    /// NEWER than its snapshot, which is what the page store's read floor
+    /// exists to prevent. Leaders default; set `false` for followers.
+    pub leader: bool,
 }
 
 #[derive(Debug)]
@@ -540,6 +547,11 @@ pub struct Bpm {
     /// guards can own a strong handle without any `Arc` pointer games
     /// (F3's "no unsafe outside the mapping" promise).
     self_ref: OnceLock<Weak<Bpm>>,
+    /// Leader pools may retry a `TooOld` miss at a fresh durable LSN;
+    /// follower pools must not: a retry would hand a follower a page newer
+    /// than its snapshot, which the page store's read floor exists to
+    /// prevent.
+    leader: bool,
 }
 
 impl Bpm {
@@ -549,6 +561,7 @@ impl Bpm {
     /// on every miss and every eviction, so it is a constructor argument,
     /// not an afterthought.
     fn new(config: BpmConfig, accounting: PerDbAccounting, durable: Arc<dyn DurableLsn>) -> Self {
+        let leader = config.leader;
         let ram = PageRam::map(config.max_frames as usize)
             .expect("pool mapping reserves (mmap failure is a boot-stopper)");
         let node_bound = match config.numa {
@@ -580,6 +593,7 @@ impl Bpm {
             accounting,
             node_bound,
             self_ref: OnceLock::new(),
+            leader,
         }
     }
 
@@ -665,7 +679,7 @@ impl Bpm {
             .await
         {
             Ok(image) => image,
-            Err(StoreError::TooOld { .. }) => {
+            Err(StoreError::TooOld { .. }) if self.leader => {
                 at_lsn = self.durable.durable_lsn(scope);
                 source
                     .get_page(
@@ -776,7 +790,7 @@ impl Bpm {
             .await
         {
             Ok(image) => image,
-            Err(StoreError::TooOld { .. }) => {
+            Err(StoreError::TooOld { .. }) if self.leader => {
                 at_lsn = self.durable.durable_lsn(scope);
                 source
                     .get_page(
