@@ -632,7 +632,11 @@ pub fn verify_unwritten<D: BlockDevice + 'static>(node: &Node<D>, scope: ScopeId
     with_ctx(|ctx| {
         block_on(async {
             let at = reference.end;
-            for segment in 1..=SEGMENTS {
+            // Segments 1..=SEGMENTS are the type-5 workload's; segment
+            // SEGMENTS+1 is the heap-DML generator's own era (D2: the
+            // two never share) — its past-high pages are just as bound
+            // to be unwritten (review round Tasks 3-7, finding 10).
+            for segment in 1..=(SEGMENTS + 1) {
                 let segment = SegmentId(segment);
                 let beyond = reference.high(segment).map_or(0, |high| high + 1);
                 for page_no in beyond..beyond + 3 {
@@ -1454,9 +1458,7 @@ impl HeapDmlGen {
                     next: None,
                     heap_only: false,
                 };
-                if fresh {
-                    self.roots.push(slot);
-                } else if !self.roots.contains(&slot) {
+                if fresh || !self.roots.contains(&slot) {
                     self.roots.push(slot);
                 }
                 vec![
@@ -1478,10 +1480,17 @@ impl HeapDmlGen {
                 }
                 let pick = ups[(self.rng.below(ups.len() as u64)) as usize];
                 let new_slot = self.slots.len() as u16;
+                // The stamp and the relink name the TARGET — a live cell.
+                // A Redirect root is updatable THROUGH its target: the
+                // marker itself is retargeted by the next prune (P05's
+                // path, which this exercises). Stamping the marker would
+                // refuse (SlotNotLive) — the legality bug the review's
+                // 500-seed sweep caught (finding 3).
                 let target = match self.slots[pick as usize] {
                     ShadowSlot::Redirect(t) => t,
                     _ => pick,
                 };
+                let stamp_slot = target;
                 let hot_link = cascade_page::NextWord::chain(
                     page,
                     new_slot,
@@ -1498,7 +1507,6 @@ impl HeapDmlGen {
                     next: None,
                     heap_only: false,
                 });
-                let stamp_slot = pick;
                 vec![
                     WalRecord::HeapStampDeleter {
                         xid,

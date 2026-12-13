@@ -781,11 +781,18 @@ impl<'a> PageMut<'a> {
                 ));
             }
         }
-        // Post-transform closure: every surviving redirect names a target
-        // the plan does not free, and a target no other verdict turns
-        // into a redirect.
+        // Post-transform closure: every redirect SURVIVING the plan names a
+        // target the plan does not free, and a target no other verdict
+        // turns into a redirect. "Surviving" means the plan's own
+        // redirects AND the image's pre-existing markers whose sources the
+        // plan leaves untouched (review round, Tasks 3-7 finding 1: a
+        // whole-chain-death plan that freed only the marker's target
+        // would otherwise emit Redirect -> Dead, a page parse refuses —
+        // permanent page poison on leader and replay alike).
         let frees = &plan.free;
-        for &(src, tgt) in &plan.redirects {
+        let redirected_sources: Vec<u16> =
+            plan.redirects.iter().map(|&(s, _)| s).collect();
+        for &(_src, tgt) in &plan.redirects {
             if frees.contains(&tgt) {
                 return Err(PageError::Malformed(
                     "plan not closed: a surviving redirect points at a freed slot",
@@ -796,7 +803,21 @@ impl<'a> PageMut<'a> {
                     "plan not closed: a redirect target is itself redirected",
                 ));
             }
-            let _ = src;
+        }
+        for idx in 0..slot_count {
+            let slot = idx as u16;
+            // A source the plan frees is demoted; a source the plan
+            // retargets carries its own validated target.
+            if frees.contains(&slot) || redirected_sources.contains(&slot) {
+                continue;
+            }
+            if let SlotState::Redirect(t) = read_slot_state(self.buf, idx)? {
+                if frees.contains(&t) {
+                    return Err(PageError::Malformed(
+                        "plan not closed: an existing redirect points at a freed slot",
+                    ));
+                }
+            }
         }
         // The survivors (slots whose post-transform state is Live) must
         // fit the cell region. Every legal image already satisfies this —
@@ -1000,19 +1021,33 @@ pub mod redo {
     ) -> Result<(), PageError> {
         let parsed = parse_cell(cell)?;
         if !is_initialized(img) {
-            let mut pm = PageMut::init(img);
+            // Validate before any byte moves: a refused insert on a
+            // never-written page leaves the zero image (review round
+            // Tasks 3-7, finding 6 — init wrote the header first).
             if slot != 0 {
                 return Err(PageError::Malformed(
                     "insert names a nonzero slot on a never-written page",
                 ));
             }
+            let mut pm = PageMut::init(img);
             return pm.append_cell(parsed.xmin, parsed.payload).map(|_| ());
         }
         let mut pm = PageMut::wrap(img)?;
         let count = pm.slot_count() as u16;
         if slot < count {
-            pm.append_into(slot, parsed.xmin, parsed.payload)
+            // A reuse finding no room is a divergence (the leader's page
+            // had it — composition is LSN-ordered), not a spill: Full
+            // from append_into is re-labeled here so the caller never
+            // retries onto a fresh page (review round Tasks 3-7, finding
+            // 7 — the doc claimed this mapping; now it exists).
+            pm.append_into(slot, parsed.xmin, parsed.payload).map_err(|e| match e {
+                PageError::Full => PageError::Malformed(
+                    "slot reuse found no room — the replay diverged from the leader's page",
+                ),
+                other => other,
+            })
         } else if slot == count {
+            // Fresh append: Full is the caller's spill signal.
             pm.append_cell(parsed.xmin, parsed.payload).map(|_| ())
         } else {
             Err(PageError::Malformed(

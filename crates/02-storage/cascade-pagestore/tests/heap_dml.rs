@@ -497,5 +497,10 @@ fn an_aborted_inserts_bytes_leave_with_the_prune_s08() {
         region.windows(13).all(|w| w != b"never-visible"),
         "the aborted row's bytes leaked into the served page"
     );
+    // And after a flush whose chain ends AT the prune: the published
+    // page_lsn metadata must match the image (review round Tasks 3-7,
+    // finding 9 — the one shape whose metadata the committed tests never
+    // exercised).
+    flush(&node, SCOPE).expect("flushes");
     verify(&node, SCOPE, &wl.reference, wl.reference.end);
 }

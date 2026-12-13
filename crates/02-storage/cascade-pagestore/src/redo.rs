@@ -131,13 +131,13 @@ pub trait RedoPlan: Send + Sync {
 
 /// The heap-insert family (§12.4) over `cascade-redo`: WAL type 5
 /// (`HeapInsert`) appended to its segment's pages under the sequential-fill
-/// rule. Transaction markers, the closed-timestamp heartbeat and the HLC
-/// high-water record are page-neutral and inert here. Everything else —
-/// `LegacyInsert`, a row image from before the page format, the reserved
-/// bulk-load and unlogged-marker families, and the heap DML family (types
-/// 10–14, until their by-name routing lands) — is a record this plan
-/// cannot apply and is not known to touch no page, and is refused rather
-/// than skipped.
+/// rule, and since the heap-dml slice the heap DML family (types 10–14)
+/// routed BY NAME to the page each record names. Transaction markers, the
+/// closed-timestamp heartbeat and the HLC high-water record are
+/// page-neutral and inert here. Everything else — `LegacyInsert`, a row
+/// image from before the page format, and the reserved bulk-load and
+/// unlogged-marker families — is a record this plan cannot apply and is
+/// not known to touch no page, and is refused rather than skipped.
 ///
 /// **Where routing resumes.** The record names a segment, not a page, so
 /// the plan asks the store for the segment's highest page and reads that

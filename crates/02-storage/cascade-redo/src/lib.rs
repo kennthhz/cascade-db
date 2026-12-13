@@ -274,10 +274,19 @@ pub fn apply_record(
             if start.0 < rd_u64(page, 8) {
                 return Ok(ApplyOutcome::Skipped);
             }
-            // A HEAP_ONLY link names a same-page HOT successor; one that
-            // names another page is a self-contradictory record (heap
-            // design law 1). Refused before any byte moves.
+            // A relink writes a pointer: a word with HAS_NEXT clear
+            // carries none (reading its page number would assert — a
+            // CRC-valid record must refuse, never abort the store;
+            // review round Tasks 3-7, finding 2). And a HEAP_ONLY link
+            // names a same-page HOT successor; one that names another
+            // page contradicts heap design law 1 (HOT is never
+            // cross-page). Both refuse before any byte moves.
             let link = NextWord::from_raw(*next);
+            if !link.has_next() {
+                return Err(RedoError::SelfContradiction(
+                    "relink carries a pointer-less word (HAS_NEXT clear)",
+                ));
+            }
             if link.flags() & NEXT_HEAP_ONLY != 0 && link.page_no() != *page_no {
                 return Err(RedoError::SelfContradiction(
                     "HEAP_ONLY relink names another page (HOT is never cross-page)",
@@ -1069,6 +1078,22 @@ mod tests {
         assert_eq!(b, b2, "the skipped pass wrote nothing to B");
         // The self-contradiction: HEAP_ONLY set, pointer to another page.
         let mut a3 = a;
+        // And the pointer-less word (HAS_NEXT clear, HEAP_ONLY set — the
+        // tip-marker shape, legal in cells but not as a relink): refused
+        // by name, never the page_no() assert (review round Tasks 3-7,
+        // finding 2).
+        let pointerless = relink(
+            5,
+            7,
+            0,
+            (cascade_page::NEXT_HEAP_ONLY as u64) << 48,
+        );
+        assert!(matches!(
+            apply_record(&mut a3, &pointerless, Lsn(0x9000)),
+            Err(RedoError::SelfContradiction(
+                "relink carries a pointer-less word (HAS_NEXT clear)"
+            ))
+        ));
         let bad = relink(
             5,
             7,

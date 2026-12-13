@@ -182,8 +182,8 @@ fn flush_reports_what_it_did() {
 fn random_mixed_workloads_equal_the_replay_t01() {
     let node = boot(Arc::new(MemBlockDevice::new()), squeezed(CACHE, DIRTY));
     create_scope(&node, SCOPE);
-    let mut wl = Workload::new(0x7E01_D11);
-    let mut gen = HeapDmlGen::new(0x6E7E_055, SegmentId(5), 0);
+    let mut wl = Workload::new(0x7E01D11);
+    let mut gen = HeapDmlGen::new(0x6E7E055, SegmentId(5), 0);
 
     let mut compared = 0usize;
     for group in 0..200 {
@@ -231,8 +231,8 @@ fn random_mixed_workloads_equal_the_replay_t01() {
 fn replay_until_every_boundary_equals_the_replay_t02() {
     let node = boot(Arc::new(MemBlockDevice::new()), no_backpressure(64));
     create_scope(&node, SCOPE);
-    let mut wl = Workload::new(0x7E02_D11);
-    let mut gen = HeapDmlGen::new(0x1E02_055, SegmentId(5), 0);
+    let mut wl = Workload::new(0x7E02D11);
+    let mut gen = HeapDmlGen::new(0x1E02055, SegmentId(5), 0);
 
     for group in 0..60 {
         if group % 3 == 2 {

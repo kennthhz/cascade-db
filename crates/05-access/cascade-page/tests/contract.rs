@@ -660,6 +660,32 @@ fn malformed_plans_refuse_atomically_p03() {
         },
         "a redirect target is itself redirected",
     );
+    // Closure over an EXISTING image marker whose source the plan leaves
+    // untouched (review round Tasks 3-7, finding 1): slot 0 is a marker
+    // pointing at slot 1 from an earlier prune; freeing slot 1 alone
+    // would leave Redirect -> Dead, a page no parse accepts. Refused.
+    {
+        let mut buf = build();
+        buf[SLOTS_BASE..SLOTS_BASE + 2]
+            .copy_from_slice(&(SLOT_REDIRECT | 1u16).to_le_bytes());
+        let snapshot = buf;
+        {
+            let mut page = PageMut::wrap(&mut buf).expect("wraps");
+            assert!(
+                page.apply_prune(&PrunePlan { free: vec![1], redirects: vec![], relink: vec![] })
+                    .is_err(),
+                "an existing marker pointing at a freed slot refuses"
+            );
+        }
+        assert_eq!(buf, snapshot, "the refusal leaves the image untouched");
+        // And the whole-chain-death form that DOES close: freeing the
+        // marker (0) and its target (1) together demotes cleanly.
+        let mut page = PageMut::wrap(&mut buf).expect("wraps");
+        page.apply_prune(&PrunePlan { free: vec![0, 1], redirects: vec![], relink: vec![] })
+            .expect("the closing plan applies");
+        let view = PageView::parse(&buf).expect("the page still parses");
+        assert!(matches!(view.slot_state(0), Ok(SlotState::Dead)));
+    }
     // Range.
     refuses(
         &PrunePlan { free: vec![99], redirects: vec![], relink: vec![] },
@@ -712,13 +738,10 @@ fn a_re_prune_retargets_the_marker_p05() {
     let view = PageView::parse(&buf).expect("parses");
     let states: Vec<(u16, SlotState)> = view.slots().collect();
     assert_eq!(states[0], (0, SlotState::Redirect(3)), "the marker retargets");
-    assert_eq!(states[2], (2, SlotState::Dead), "the old target goes Dead");
     assert_eq!(states[3], (3, SlotState::Live((PAGE_SIZE - 28) as u16)));
-    // Two survivors: slot 2 (earlier) deepest at PAGE_SIZE-56, slot 3
-    // shallowest at PAGE_SIZE-28 — slot order maps deepest-first.
-    assert_eq!(states[2], (2, SlotState::Dead), "the old target goes Dead");
     // Slot 2's cell is REMOVED (the middle version freed); slot 3 (v4)
     // is the only survivor and lands deepest-first at the tail.
+    assert_eq!(states[2], (2, SlotState::Dead), "the old target goes Dead");
     assert_eq!(&buf[PAGE_SIZE - 28..PAGE_SIZE], &v4_bytes[..], "v4 verbatim");
     let free_offset = u16::from_le_bytes([buf[6], buf[7]]) as usize;
     assert_eq!(free_offset, PAGE_SIZE - 28);
