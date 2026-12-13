@@ -69,6 +69,17 @@ pub const NEXT_HAS_NEXT: u16 = 1 << 0;
 pub const NEXT_HEAP_ONLY: u16 = 1 << 1;
 /// `next`-word flag (§12): the tuple carries out-of-line TOASTed columns.
 pub const NEXT_HAS_TOAST: u16 = 1 << 2;
+/// The deleter stamp's lock-only hint (record 11's `XMAX_LOCK_ONLY`):
+/// the xmax word carries a lock, not a delete — lock-only rows stay
+/// invisible-but-present for `FOR UPDATE` re-checks. Applied
+/// clear-then-OR at replay (PG's `heapam_xlog.c` lock-bit law): exactly
+/// the two `NEXT_XMAX_*` bits are cleared, then the record's set —
+/// every other flag bit survives.
+pub const NEXT_XMAX_LOCK_ONLY: u16 = 1 << 3;
+/// The deleter stamp's key-update hint (record 11's `XMAX_UPDATES_KEY`,
+/// PG's `HEAP_KEYS_UPDATED`): the delete/update touched key columns, so
+/// concurrent unique-key inserters must wait on this transaction.
+pub const NEXT_XMAX_UPDATES_KEY: u16 = 1 << 4;
 
 /// The packed chain word occupying the cell's third field (`next`, WP1 F2 —
 /// upstream §12's next-tuple pointer; the heap has no undo, so chains run
@@ -814,6 +825,16 @@ mod tests {
         // flags the caller passes.
         assert!(NextWord::chain(7, 9, 0).has_next());
         assert!(NextWord::chain(7, 9, u16::MAX).has_next());
+
+        // The flag surface's assigned bits, pinned (PG18 comparison
+        // finding 2 — a one-way door Task 3's stamp apply will build on):
+        // three F2 bits plus the two lock hints, distinct, inside the
+        // flags field's low nibble.
+        assert_eq!(NEXT_HAS_NEXT, 1 << 0);
+        assert_eq!(NEXT_HEAP_ONLY, 1 << 1);
+        assert_eq!(NEXT_HAS_TOAST, 1 << 2);
+        assert_eq!(NEXT_XMAX_LOCK_ONLY, 1 << 3);
+        assert_eq!(NEXT_XMAX_UPDATES_KEY, 1 << 4);
 
         // NONE and from_raw(0) are the same chain-ending word; its accessors
         // refuse to synthesize a position.

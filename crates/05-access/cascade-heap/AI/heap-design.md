@@ -167,7 +167,7 @@ A holder that has committed or aborted is not a holder. The wait has the bound t
 | `FOR NO KEY UPDATE` | The same, with `XMAX_LOCK_ONLY` only |
 | `FOR SHARE`, `FOR KEY SHARE` | A lock-manager entry for the relation and the version's locator, plus the row's `HAS_MANAGER_LOCKS` hint, set under the page's exclusive pin (layer §6.10) |
 
-`XMAX_LOCK_ONLY` tells a plain read to ignore the deleter word: the engine passes no deleter to the visibility rule, so readers never wait and never see a locked row as deleted. Every write and every exclusive locker consults both places — the header word and the lock manager's shared holders — for the version it targets. The two flags are bits in the `next` word's flag field, which the page layer assigns: format F2 assigns three, and the rest are unassigned.
+`XMAX_LOCK_ONLY` tells a plain read to ignore the deleter word: the engine passes no deleter to the visibility rule, so readers never wait and never see a locked row as deleted. Every write and every exclusive locker consults both places — the header word and the lock manager's shared holders — for the version it targets. The two flags are bits in the `next` word's flag field, which the page layer assigns: format F2 assigns three, plus `NEXT_XMAX_LOCK_ONLY = 1<<3` and `NEXT_XMAX_UPDATES_KEY = 1<<4` for this table (the two record-11 lock hints); the rest are unassigned. Record 11's apply is clear-then-OR over exactly the two lock bits — a shared-lock hint (`HAS_MANAGER_LOCKS`) on the same cell survives a lock-only stamp, matching record 12's preserve-law (PG18 comparison finding 2).
 
 `lock_row` runs the conflict check first and returns `Locked { outcome, row }`, with the row present if the lock was taken. One lookup serves `SELECT … FOR UPDATE`.
 
@@ -277,7 +277,9 @@ The engine has no visibility logic of its own. `Snapshot::row_visible` with the 
 
 **Eligibility.** A version may be removed only when its creator and its deleter are both resolved — committed or aborted — with commit timestamps older than the cleanup watermark. A stamp that is still in progress is never eligible, because its transaction may still roll back and a read-committed re-check may need the row.
 
-**Mechanics** follow the page design's worked example: a same-page successor makes the root a redirect; a cross-page successor keeps a stub; a standalone dead tuple becomes dead; a survivor whose successor was removed is relinked.
+**Mechanics** follow the page design's worked example: a same-page successor makes the root a redirect; a cross-page successor keeps a stub; a standalone dead tuple becomes dead; a survivor whose successor was removed is relinked. When the chain's LAST version has died too, the root's redirect (or the root cell itself) joins the `free` list as a Redirect → Dead demotion — the whole chain dies in one prune pass (PG's whole-chain-death, `pruneheap.c:1171-1179`; page design D1's table row).
+
+**Chain continuity** guards the walk that computes all of this (PG's `pruneheap.c:1071-1073`): a hop from one version to the next is followed only if the next cell's `xmin` equals the current cell's `xmax`. Slot reuse (`append_into`) makes `(page, slot)` contents non-stable over time — without the continuity check, a walk can follow a reused slot's bytes as if they were the chain's next version. The same law binds fetch-by-Tid traversal (page design D5).
 
 **Applying.** The plan goes through `apply_prune`, which validates it against the image and transforms or refuses as a whole (page D2). The plan is the `HEAP_PRUNE` record (§9), so replay reproduces the verdicts without a status table.
 

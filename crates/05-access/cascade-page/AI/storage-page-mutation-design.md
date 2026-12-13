@@ -172,6 +172,7 @@ Slot_count never shrinks and slot indices never renumber — they are the Tid's 
 | Live → Redirect | prune (`PrunePlan::redirects`) | prune |
 | Redirect → Redirect | re-prune retargets the marker to a newer surviving version | prune |
 | Live → Dead | prune (`PrunePlan::free`) | prune |
+| Redirect → Dead | prune (`PrunePlan::free` names the marker) | prune — the chain's LAST version died too (PG's whole-chain-death, `pruneheap.c:1171-1179`: "the entire chain is dead — mark the root line pointer LP_DEAD"; its own comment: "changing a redirect (even to DEAD state) doesn't count") |
 | Dead → Unused | `apply_slot_free` | vacuum, after its index cleanup |
 | Redirect → Unused | `apply_slot_free` | vacuum, after its index cleanup |
 | Unused → Live | `append_into` | insert (slot reuse) |
@@ -202,7 +203,12 @@ The engine computes the plan at prune time, reading the status table (its `txn_i
 
 Replay is pure application: deterministic, idempotent by LSN, self-contained per page. That same rule is also why prune can never touch indexes — entry cleanup belongs to vacuum, and its records are index pages'.
 
-`PageMut::apply_prune(plan)` validates the whole plan against the current image first (slot in range, redirect targets live, relinked slots live, and the plan **closed**: no redirect may point at a slot the same plan frees) and refuses with the page untouched on any failure — the layer's validate-before-mutate rule (L2). Valid plans apply as one atomic pass: markers, relinks, then compaction (D3). Readers never observe a mid-transform image: compute-side mutation is exclusive-pinned under the BPM access model; replay-side application is to the replayer's own image, and a torn image is refused by the outer page CRC — the checksum cascade-page deliberately does not carry and storage owns (the CRC division in cascade-page's CONTEXT).
+`PageMut::apply_prune(plan)` validates the whole plan against the current image first and refuses with the page untouched on any failure — the layer's validate-before-mutate rule (L2). The validation list (amended at the PG18 comparison review, findings 1/3/4/6; PG asserts the from-state of every verdict, `pruneheap.c:1585-1701`):
+
+- **Every verdict names its expected from-state** — `free`: Live, or Redirect (the whole-chain-death demotion, D1's Redirect → Dead row); `redirects`: Live, or Redirect (a re-prune retarget) with **target ≠ source** (a redundant self- or no-op retarget refuses, per PG's `Assert(ItemIdGetRedirect(fromlp) != tooff)`); `relink`: Live.
+- **Redirect targets are live, in range, and heap-only** — the target's cell carries `NEXT_HEAP_ONLY` (page-structural, checkable with zero engine state; PG's `page_verify_redirects` asserts it, `pruneheap.c:1739-1764`).
+- **The plan is closed on the POST-transform redirect set**: no redirect surviving the plan may point at a slot the plan frees. Equivalently: apply `redirects` first, then `free` demotions/frees — PG's `redirected` → `nowdead` → `nowunused` order (`pruneheap.c:1576-1702`). Closure against the PRE-transform image would refuse the only legal plan for a deleted, previously-pruned chain (the redirect names its last version, which this same plan frees).
+- **The surviving cells fit the region**: the plan's compaction must check the survivors' total length against the cell region before any byte moves (PG's "corrupted item lengths" check, `bufpage.c:785-789`) — parse checks each cell's bounds, not their sum. Valid plans apply as one atomic pass: markers, relinks, then compaction (D3). Readers never observe a mid-transform image: compute-side mutation is exclusive-pinned under the BPM access model; replay-side application is to the replayer's own image, and a torn image is refused by the outer page CRC — the checksum cascade-page deliberately does not carry and storage owns (the CRC division in cascade-page's CONTEXT).
 
 ### D3 — Compact on prune, always, in the same pass
 
@@ -252,6 +258,10 @@ Slot 0 does **not** become Unused: row 7 is still live, and its index entry stil
 
 If row 7 is updated yet again (v4 lands on this page, HOT) and the page is pruned again, the same mechanics **retarget** the root: Redirect(2) → Redirect(4), and slot 2 — whose cell is now freed — goes Dead. That is the table's Redirect → Redirect row; without it, an update-heavy page could only ever be pruned once.
 
+And when row 7 is finally deleted and every version dies, the NEXT prune demotes the root in the same pass that frees the last version: the plan `free: [0, 4]` names slot 0 (a Redirect) and slot 4 (a Live cell) together — the table's Redirect → Dead row, PG's whole-chain-death. The closure rule above is what makes this representable: evaluated on the post-transform redirect set, the plan has no surviving redirects, so it passes — where a pre-transform reading ("slot 0's redirect points at 4, which the plan frees") would refuse the only legal plan and strand every deleted HOT chain behind two extra vacuum passes.
+
+Compaction copies survivors verbatim into the fresh run; in legal history survivor offsets are monotone (cells only grow downward), so an in-place memmove in slot order is safe — but only AFTER the validation list above (total size, from-states, closure) has passed, and a plan-producing image that somehow violated monotonicity must go through copy-out, not memmove (PG's presorted/scratch discipline, `bufpage.c:455-468`).
+
 ### D4 — Redo-apply primitives for heap pages live in this crate
 
 The heap format authority is the one legal writer of heap page bytes — and §9 says the replaying side knows page formats "only as far as the redo apply functions need". Those functions *are* this crate's surface (the L2 principle, instantiated for kind 1). A `redo` module over raw images:
@@ -272,6 +282,8 @@ pub fn apply_slot_free(img: &mut [u8; PAGE_SIZE], slot: u16) -> Result<(), PageE
 The format contributes the walk's vocabulary; the engine owns every visibility decision inside it (parse stays structural — WP1 F2 discipline):
 
 - `slot_state(slot)` → the engine branches: Unused = engine bug (assert — §12 invariant 2 was supposed to prevent this), Dead = NotVisible, Redirect = jump to target, Live = evaluate.
+- **Chain continuity (PG's law, `pruneheap.c:1071-1073`):** a hop is only followed if the next version's `xmin` equals the current cell's `xmax`. Slot reuse makes `(page, slot)` contents non-stable over time — `append_into` refills slots — so without the continuity check a walk can follow a reused slot's bytes as if they were the chain's next version. The engine's planner and traversal must both carry it.
+- **Chain shape (PG's `page_verify_redirects` + HOT invariant):** at most one redirect per HOT chain (chain identity is engine-side — the page cannot enforce it, but the planner must maintain it), and a redirect's target always names a heap-only cell (the structural half is D2 validation's).
 - On an invisible Live cell: `next.has_next()` → hop (same page via slot; cross-page via the engine, which resolves the relation-local `PageNo`).
 - The "HOT-updated root" derivation (`HAS_NEXT` && same page) becomes one call (`NextWord::is_hot_link(page_no)`-shaped convenience) so engines never re-derive the predicate by hand.
 
