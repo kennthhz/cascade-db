@@ -25,12 +25,44 @@ pub struct SegmentId(pub u32);
 /// Page offset within a segment.
 pub type PageNo = u32;
 
+/// What a page *is* — the memory layer's attribution key (decision M-8,
+/// memory FR-1.5's kind reservation). Kinds share the id space: an undo
+/// page and a data page of the same `(db, segment, page_no)` are different
+/// pages — distinct in `Eq`/`Hash`, so they never collide in the pool's
+/// placement or table. Reserved for the IOT-era consumers (undo residency,
+/// status pages, columnar); v1 constructs [`PageKind::Data`] only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PageKind {
+    /// Table/index data pages (the only kind v1 writes).
+    #[default]
+    Data = 0,
+    /// Undo-segment pages (the IOT engine's old-version store).
+    Undo = 1,
+    /// Transaction-status pages (the durable backing of the status table).
+    TxnStatus = 2,
+    /// Reserved for the columnar engine's page kind (bpm CONTEXT's open
+    /// question keeps the door open).
+    Columnar = 3,
+}
+
 /// Globally unique, backend-agnostic identifier for an 8 KB page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageId {
     pub db: DatabaseId,
     pub segment: SegmentId,
     pub page_no: PageNo,
+    /// What the page is (decision M-8). `Default` is [`PageKind::Data`] —
+    /// existing constructions that predate the field read `..`-free only if
+    /// they use [`PageId::data`]; the sweep (T1.1) added the field to every
+    /// literal with `Data`.
+    pub kind: PageKind,
+}
+
+impl PageId {
+    /// A data-page identifier — the v1 constructor (kind [`PageKind::Data`]).
+    pub fn data(db: DatabaseId, segment: SegmentId, page_no: PageNo) -> Self {
+        PageId { db, segment, page_no, kind: PageKind::Data }
+    }
 }
 
 /// A writing scope (storage-layer-design.md §4.2): the unit of log order,
@@ -312,6 +344,12 @@ const BUF_ALIGN: usize = 4096;
 
 impl AlignedBuf {
     /// A zero-filled buffer of `len` bytes, [`BUF_ALIGN`]-aligned.
+    // The one sanctioned `handle_alloc_error` site in the workspace
+    // (clippy.toml ban, memory FR-3.5): AlignedBuf is L0's raw-buffer
+    // allocator adapter — it must translate raw alloc errors to the abort
+    // path, exactly like `Vec`'s own internals. Everything above L0 turns
+    // allocation failure into a value (`MemError`) instead.
+    #[allow(clippy::disallowed_methods)]
     pub fn zeroed(len: usize) -> Self {
         assert!(len > 0, "AlignedBuf must hold at least one byte");
         let layout = std::alloc::Layout::from_size_align(len, BUF_ALIGN)
@@ -551,5 +589,41 @@ mod tests {
         // S3: storage-contract futures stay on the calling core. If this
         // assertion fails to compile, LocalBoxFuture grew a Send bound.
         static_assertions::assert_not_impl_any!(LocalBoxFuture<'static, ()>: Send);
+    }
+}
+
+#[cfg(test)]
+mod pagekind_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    // T1.1 goldens: kinds live in the same id space — distinct in Eq and
+    // Hash (never colliding in the pool's placement or table), with Data
+    // as the default for every pre-kind construction path.
+    #[test]
+    fn kinds_are_distinct_in_eq_and_hash() {
+        let base = |k: PageKind| PageId { db: DatabaseId(7), segment: SegmentId(3), page_no: 9, kind: k };
+        let all = [PageKind::Data, PageKind::Undo, PageKind::TxnStatus, PageKind::Columnar];
+        // Eq: pairwise distinct.
+        for i in 0..all.len() {
+            assert_ne!(base(all[i]), base(all[(i + 1) % all.len()]));
+        }
+        // Hash: four kinds → four distinct set entries.
+        let set: HashSet<PageId> = all.iter().map(|&k| base(k)).collect();
+        assert_eq!(set.len(), 4, "kinds hash apart (placement collision law)");
+        // Discriminants are stable and ordered (the frozen hash mixes them).
+        assert_eq!(PageKind::Data as u8, 0);
+        assert_eq!(PageKind::Undo as u8, 1);
+        assert_eq!(PageKind::TxnStatus as u8, 2);
+        assert_eq!(PageKind::Columnar as u8, 3);
+    }
+
+    #[test]
+    fn data_constructor_is_the_v1_default() {
+        let via_ctor = PageId::data(DatabaseId(1), SegmentId(2), 3);
+        assert_eq!(via_ctor.kind, PageKind::Data);
+        // Hash/eq ignore nothing: a Data id equals the same fields with Data kind.
+        let literal = PageId { db: DatabaseId(1), segment: SegmentId(2), page_no: 3, kind: PageKind::Data };
+        assert_eq!(via_ctor, literal);
     }
 }

@@ -1,0 +1,8 @@
+# Architecture §9 / memory-requirements FR-3.5 (memkit task T6.1, test K6):
+# allocation failure is a VALUE on the request path — never an abort.
+# `MemError` (cascade-memkit) is the only translation point. The single
+# sanctioned call site is `cascade-types::AlignedBuf` (L0's raw-buffer
+# allocator adapter), grandfathered with a documented allow at the fn.
+disallowed-methods = [
+    "std::alloc::handle_alloc_error",
+]
