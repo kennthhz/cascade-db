@@ -37,7 +37,7 @@
 
 use std::sync::Arc;
 
-use cascade_types::{DatabaseId, PageId, SegmentId, PAGE_SIZE};
+use cascade_types::{DatabaseId, PageId, PageKind, SegmentId, PAGE_SIZE};
 
 use crate::pools::PoolRegistry;
 
@@ -98,7 +98,7 @@ impl DemoHeap {
         for page_no in 0..pages {
             // Placement: the same hash any page of this relation would
             // get, forever (frozen algorithm, frozen segment id).
-            let page_id = PageId { db, segment: DEMO_SEGMENT, page_no };
+            let page_id = PageId { db, segment: DEMO_SEGMENT, page_no, kind: PageKind::Data };
             let numa = pools
                 .pool_for_page(&page_id)
                 .expect("validated config pools every page")
@@ -224,7 +224,7 @@ mod tests {
         let rows = ROWS_PER_PAGE * 5;
         let heap = DemoHeap::populate(rows, DatabaseId(0), &mut pools).expect("fits");
         for page_no in 0..DemoHeap::pages_for(rows) {
-            let page_id = PageId { db: DatabaseId(0), segment: DEMO_SEGMENT, page_no };
+            let page_id = PageId { db: DatabaseId(0), segment: DEMO_SEGMENT, page_no, kind: PageKind::Data };
             let pool = pools.pool_for_page(&page_id).expect("pooled");
             let expect_addr = pool.memory().addr() + (page_no as usize) * PAGE_SIZE;
             // First row of each page decodes through the stored address.

@@ -15,7 +15,7 @@ use cascade_runtime::{
     pin, Runtime, RuntimeConfig, SyntheticTopology, TopologyProvider,
 };
 use cascade_runtime::topology::SysTopology;
-use cascade_types::{DatabaseId, PageId, SegmentId};
+use cascade_types::{DatabaseId, PageId, PageKind, SegmentId};
 
 fn allowed4() -> Vec<u32> {
     let mut allowed = pin::current_affinity();
@@ -273,6 +273,7 @@ fn page(db: u32, segment: u32, page_no: u32) -> PageId {
         db: DatabaseId(db),
         segment: SegmentId(segment),
         page_no,
+        kind: PageKind::Data,
     }
 }
 
@@ -386,10 +387,12 @@ fn placement_is_stable_across_process_restarts() {
         std::process::exit(0);
     }
 
-    // Golden literals, computed independently of the crate (FNV-1a over
-    // the 12 little-endian key bytes): (db, seg, page) → index at 3 pools.
+    // Golden literals, recomputed for the kind-augmented key (T1.1 added
+    // the kind byte pre-data; FNV-1a over the 12 LE key bytes + kind):
+    // (db, seg, page) → index at 3 pools. key(1,0,0)→2, key(1,0,1)→2,
+    // key(12345,678,9)→1.
     const GOLDEN_3: [(u32, u32, u32); 3] = [(1, 0, 0), (1, 0, 1), (12345, 678, 9)];
-    const GOLDEN_IDX_3: [usize; 3] = [2, 1, 1];
+    const GOLDEN_IDX_3: [usize; 3] = [2, 2, 1];
     let reg = registry_with_pools(3);
     for (key, &want) in GOLDEN_3.iter().zip(GOLDEN_IDX_3.iter()) {
         let (db, seg, no) = *key;

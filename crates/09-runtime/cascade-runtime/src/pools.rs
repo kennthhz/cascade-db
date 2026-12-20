@@ -22,6 +22,7 @@
 
 use std::io;
 
+use arc_swap::ArcSwap;
 use cascade_types::{PageId, PAGE_SIZE};
 
 use crate::{config::RuntimeConfig, mapping::Mapping};
@@ -117,6 +118,11 @@ impl NumaPoolHandle {
 /// The boot-time pool registry (§10.1 step 5), in config order.
 pub struct PoolRegistry {
     pools: Vec<NumaPoolHandle>,
+    /// The versioned placement snapshot (memory FR-1.9, task T7.5):
+    /// boot-static at version 1, swapped by the catalog's affinity feed
+    /// when it exists. Frames stamp the version they installed under; the
+    /// pools' own BPM instances bump through `set_placement`'s caller.
+    placement: ArcSwap<cascade_bpm::PlacementSnapshot>,
 }
 
 impl PoolRegistry {
@@ -152,7 +158,15 @@ impl PoolRegistry {
                 node_bound,
             });
         }
-        Ok(PoolRegistry { pools })
+        let num_numas = pools.len();
+        Ok(PoolRegistry {
+            pools,
+            placement: ArcSwap::from_pointee(cascade_bpm::PlacementSnapshot {
+                version: 1,
+                num_numas,
+                single: std::collections::HashMap::new(),
+            }),
+        })
     }
 
     /// How many pools — also `num_numas` for the FR-22 `cross`-affinity
@@ -188,15 +202,36 @@ impl PoolRegistry {
         self.pools.iter().position(|p| p.numa == numa)
     }
 
-    /// FR-22 placement for a `cross`-affinity page: the frozen
-    /// `home_numa(page, num_numas)` (ADR-0003 item 5) — a single direct
-    /// lookup, no miss-probing (§8.1). The result depends only on the page
-    /// key and the pool count, so the same `PageId` lands in the same pool
-    /// from any reactor and across restarts. `None` only for an empty
+    /// FR-22 placement for a page (memory FR-1.9's versioned law, task
+    /// T7.5): the boot-static snapshot places `single`-affinity databases
+    /// on their bound pool; everything else falls through to the frozen
+    /// `home_numa(page, num_numas)` hash (ADR-0003 item 5) — a single
+    /// direct lookup, no miss-probing (§8.1). `None` only for an empty
     /// registry (boot never builds one).
     pub fn pool_for_page(&self, page_id: &PageId) -> Option<&NumaPoolHandle> {
-        let idx = cascade_bpm::home_numa(page_id, self.pools.len());
+        let snap = self.placement.load();
+        let idx = cascade_bpm::home_numa_v(page_id, &snap);
         self.pools.get(idx)
+    }
+
+    /// The boot-static placement producer (task T7.5, review R2-M5): an
+    /// all-`cross` snapshot at version 1 — the honest boot default while
+    /// the catalog's affinity feed does not exist. `single` assignments
+    /// arrive from local metadata here (the swap mechanism lands with the
+    /// catalog feed).
+    pub fn set_placement_single(&self, version: u32, singles: Vec<(cascade_types::DatabaseId, u32)>) {
+        let snap = cascade_bpm::PlacementSnapshot {
+            version,
+            num_numas: self.pools.len(),
+            single: singles.into_iter().collect(),
+        };
+        self.placement.store(std::sync::Arc::new(snap));
+    }
+
+    /// The current placement snapshot (inspection; the version is what
+    /// the pools' frames stamp).
+    pub fn placement(&self) -> arc_swap::Guard<std::sync::Arc<cascade_bpm::PlacementSnapshot>> {
+        self.placement.load()
     }
 }
 
