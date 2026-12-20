@@ -25,12 +25,18 @@ pub enum AcceptAction<S> {
         core: CoreId,
         payload: HandoffPayload<S>,
         conn_guard: ConnGaugeGuard,
+        /// The session-memory admission guard (memory FR-5.4, task T7.6):
+        /// the receiver drops it at session teardown, releasing the
+        /// reserved budget. `None` when the acceptor runs meter-free.
+        session_meter: Option<cascade_memkit::meter::MemSessionGuard>,
     },
     /// Proxy whole session to the leader node (managed service only).
     Proxy {
         leader: NodeId,
         payload: HandoffPayload<S>,
         conn_guard: ConnGaugeGuard,
+        /// As [`AcceptAction::HandOff::session_meter`].
+        session_meter: Option<cascade_memkit::meter::MemSessionGuard>,
     },
     /// Out-of-band query cancellation request.
     Cancel(CancelKey),
@@ -44,6 +50,10 @@ pub struct Acceptor {
     startup_cfg: StartupConfig,
     live_conns: Arc<AtomicU32>,
     in_flight_handshakes: Arc<AtomicU32>,
+    /// The session-memory admission meter (memory FR-5.4, task T7.6):
+    /// `None` keeps the acceptor meter-free (every existing construction
+    /// is unchanged); `Some` gates accepts on the ledger's session budget.
+    session_meter: Option<Arc<cascade_memkit::meter::MemMeter>>,
 }
 
 impl Acceptor {
@@ -57,6 +67,26 @@ impl Acceptor {
             startup_cfg,
             live_conns,
             in_flight_handshakes: Arc::new(AtomicU32::new(0)),
+            session_meter: None,
+        }
+    }
+
+    /// Attaches the session-memory admission meter (task T7.6): accepts
+    /// reserve against the ledger's session budget and release on the
+    /// guard's drop (the hand-off carries the guard to the session's
+    /// teardown owner).
+    pub fn with_session_meter(
+        cfg: SessionConfig,
+        startup_cfg: StartupConfig,
+        live_conns: Arc<AtomicU32>,
+        meter: Arc<cascade_memkit::meter::MemMeter>,
+    ) -> Self {
+        Self {
+            cfg,
+            startup_cfg,
+            live_conns,
+            in_flight_handshakes: Arc::new(AtomicU32::new(0)),
+            session_meter: Some(meter),
         }
     }
 
@@ -113,6 +143,25 @@ impl Acceptor {
             ))
             .await?;
             return Ok(AcceptAction::Rejected);
+        };
+
+        // Session-memory admission (memory FR-5.4, task T7.6): the meter's
+        // budget is the ledger's; the guard rides the hand-off and releases
+        // at session teardown. Refusal answers `53300` like the count gate.
+        let session_meter = match &self.session_meter {
+            Some(meter) => match cascade_memkit::meter::MemSessionGuard::try_acquire(Arc::clone(meter)) {
+                Some(guard) => Some(guard),
+                None => {
+                    let mut conn = PgConnection::new(stream, leftover, self.cfg.frame_limits);
+                    conn.send_fatal_and_close(&ErrorFields::fatal(
+                        sqlstate::TOO_MANY_CONNECTIONS,
+                        "sorry, too many clients already",
+                    ))
+                    .await?;
+                    return Ok(AcceptAction::Rejected);
+                }
+            },
+            None => None,
         };
 
         let Some(db_id) = placer.resolve_database(&msg.database) else {
@@ -176,6 +225,7 @@ impl Acceptor {
                         read_only,
                     },
                     conn_guard,
+                    session_meter,
                 })
             }
             Placement::Proxy(leader) => {
@@ -193,6 +243,7 @@ impl Acceptor {
                         read_only,
                     },
                     conn_guard,
+                    session_meter,
                 })
             }
         }

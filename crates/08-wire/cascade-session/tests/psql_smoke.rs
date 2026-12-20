@@ -222,6 +222,7 @@ fn real_psql_connects_with_scram_and_runs_queries_and_copy() {
                 core,
                 payload,
                 conn_guard: _guard,
+                session_meter: _session_meter,
             } = acceptor
                 .accept_one(TestTcp(tcp), peer, false, &TestPlacer, &mut rng)
                 .await
