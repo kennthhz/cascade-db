@@ -20,7 +20,10 @@ members = [
     # 04-txn
     "crates/04-txn/cascade-mvcc",
     "crates/04-txn/cascade-undo",
+    "crates/04-txn/cascade-txn-api",
     # 05-access
+    "crates/05-access/cascade-access-api",
+    "crates/05-access/cascade-access-dispatch",
     "crates/05-access/cascade-page",
     "crates/05-access/cascade-btree",
     "crates/05-access/cascade-heap",
@@ -110,7 +113,10 @@ cascade-bpm       = { path = "crates/03-memory/cascade-bpm" }
 cascade-memkit    = { path = "crates/03-memory/cascade-memkit" }
 cascade-mvcc      = { path = "crates/04-txn/cascade-mvcc" }
 cascade-undo      = { path = "crates/04-txn/cascade-undo" }
+cascade-txn-api   = { path = "crates/04-txn/cascade-txn-api" }
 cascade-page      = { path = "crates/05-access/cascade-page" }
+cascade-access-api = { path = "crates/05-access/cascade-access-api", default-features = false }
+cascade-access-dispatch = { path = "crates/05-access/cascade-access-dispatch" }
 cascade-btree     = { path = "crates/05-access/cascade-btree" }
 cascade-heap      = { path = "crates/05-access/cascade-heap" }
 cascade-catalog   = { path = "crates/06-catalog/cascade-catalog" }

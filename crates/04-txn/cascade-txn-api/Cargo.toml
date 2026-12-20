@@ -1,0 +1,21 @@
+[package]
+name        = "cascade-txn-api"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "Transaction seams engines consume: snapshots, the visibility rule, waiting, row locks (L4). Access-api design §4; sql-mvp-design §3."
+
+[features]
+fake = []
+
+[dependencies]
+cascade-types = { workspace = true }
+thiserror     = { workspace = true }
+
+[dev-dependencies]
+futures-lite      = { workspace = true }
+static_assertions = { workspace = true }
+cascade-telemetry = { workspace = true }

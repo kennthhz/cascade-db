@@ -1,0 +1,26 @@
+[package]
+name        = "cascade-access-api"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "The table access contract every engine implements, with the in-memory fake and the conformance suite (L5). Access-api design §5–§9."
+
+[features]
+default = ["fake", "conformance"]
+fake = []
+conformance = ["fake"]
+
+[dependencies]
+cascade-types     = { workspace = true }
+cascade-txn-api   = { workspace = true, features = ["fake"] }
+cascade-pgtypes   = { workspace = true }
+cascade-telemetry = { workspace = true }
+thiserror         = { workspace = true }
+futures-lite      = { workspace = true }
+
+[dev-dependencies]
+futures-lite      = { workspace = true }
+static_assertions = { workspace = true }

@@ -191,6 +191,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "981520c98f422fcc584dc1a95c334e6953900b9106bc47a9839b81790009eb21"
 
 [[package]]
+name = "cascade-access-api"
+version = "0.1.0"
+dependencies = [
+ "cascade-pgtypes",
+ "cascade-telemetry",
+ "cascade-txn-api",
+ "cascade-types",
+ "futures-lite",
+ "static_assertions",
+ "thiserror",
+]
+
+[[package]]
+name = "cascade-access-dispatch"
+version = "0.1.0"
+dependencies = [
+ "cascade-access-api",
+ "cascade-pgtypes",
+ "cascade-telemetry",
+ "cascade-txn-api",
+ "cascade-types",
+ "futures-lite",
+ "static_assertions",
+]
+
+[[package]]
 name = "cascade-blockdev"
 version = "0.1.0"
 dependencies = [
@@ -206,6 +232,10 @@ dependencies = [
 name = "cascade-bpm"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
+ "cascade-memkit",
+ "cascade-page",
+ "cascade-redo",
  "cascade-storage-api",
  "cascade-telemetry",
  "cascade-types",
@@ -315,14 +345,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "cascade-memkit"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "cascade-telemetry",
+ "cascade-types",
+ "libc",
+ "static_assertions",
+]
+
+[[package]]
 name = "cascade-mvcc"
 version = "0.1.0"
 dependencies = [
  "cascade-error",
+ "cascade-storage-api",
  "cascade-telemetry",
+ "cascade-txn-api",
  "cascade-types",
  "cascade-undo",
  "cascade-wal",
+ "cascade-wal-format",
+ "futures-lite",
 ]
 
 [[package]]
@@ -375,6 +420,7 @@ version = "0.1.0"
 dependencies = [
  "cascade-error",
  "cascade-types",
+ "thiserror",
 ]
 
 [[package]]
@@ -489,6 +535,7 @@ dependencies = [
 name = "cascade-session"
 version = "0.1.0"
 dependencies = [
+ "cascade-memkit",
  "cascade-pgwire",
  "futures-lite",
  "rustls",
@@ -543,6 +590,17 @@ name = "cascade-tenant"
 version = "0.1.0"
 dependencies = [
  "cascade-types",
+]
+
+[[package]]
+name = "cascade-txn-api"
+version = "0.1.0"
+dependencies = [
+ "cascade-telemetry",
+ "cascade-types",
+ "futures-lite",
+ "static_assertions",
+ "thiserror",
 ]
 
 [[package]]

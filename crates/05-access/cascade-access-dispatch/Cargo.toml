@@ -1,0 +1,29 @@
+[package]
+name        = "cascade-access-dispatch"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "The dispatch enums above the engines (Table/TableScan/Maintenance), the RelId registry with pending-DDL visibility, and abort_unresolved (L5). Access-api design §5/§7; sql-mvp-design §5."
+
+[features]
+default = ["fake"]
+fake = ["cascade-access-api/fake"]
+
+[dependencies]
+cascade-types     = { workspace = true }
+cascade-pgtypes   = { workspace = true }
+# FR-8.1's layering edge: dispatch → access-api ONLY (txn-api/telemetry were
+# dep-only for tests — moved to dev-deps, round-1 finding 3).
+cascade-access-api = { workspace = true, default-features = false }
+
+[dev-dependencies]
+futures-lite      = { workspace = true }
+static_assertions = { workspace = true }
+cascade-types     = { workspace = true }
+cascade-txn-api   = { workspace = true, features = ["fake"] }
+cascade-telemetry = { workspace = true }
+# The suite's fixtures need the fake + conformance features (tests only).
+cascade-access-api = { workspace = true, features = ["fake", "conformance"] }
