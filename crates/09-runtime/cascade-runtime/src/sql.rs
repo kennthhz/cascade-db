@@ -21,9 +21,10 @@ use cascade_pg_parser as pgp;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SqlError {
     /// The parser refused the text — PG's own message (e.g.
-    /// `syntax error at or near "SELEC"`).
+    /// `syntax error at or near "SELEC"`), plus the byte offset PG's caret
+    /// points at when it reported one.
     #[error("{message}")]
-    Syntax { message: String },
+    Syntax { message: String, position: Option<i32> },
     #[error("relation \"{name}\" does not exist")]
     UndefinedTable { name: String },
     #[error("column \"{name}\" does not exist")]
@@ -314,12 +315,14 @@ pub fn split_statements(sql: &str) -> Vec<String> {
 /// Parses one statement (no trailing `;` — callers strip it) and resolves
 /// it against the fixed schema.
 pub fn parse(sql: &str) -> Result<Stmt, SqlError> {
-    let tree = pgp::parse(sql).map_err(|e| SqlError::Syntax { message: e.message })?;
+    let tree =
+        pgp::parse(sql).map_err(|e| SqlError::Syntax { message: e.message, position: e.position })?;
     match tree.stmts() {
         [] => Ok(Stmt::Empty),
         [stmt] => resolve(stmt),
         [..] => Err(SqlError::Syntax {
             message: "one statement at a time — split on ';' first".into(),
+            position: None,
         }),
     }
 }
@@ -345,20 +348,52 @@ fn resolve(stmt: &pgp::Stmt) -> Result<Stmt, SqlError> {
             parameter,
             value,
         } => resolve_alter_database_set(name, parameter, value.as_ref()),
+        // The widened surface (slice 5): the debug engine refuses the new
+        // statement kinds with the analyzer's 0A000 — the real engine's
+        // resolver serves them from slice 9 onward.
+        pgp::Stmt::Update(_) => Err(SqlError::Unsupported { command: "update".into() }),
+        pgp::Stmt::Delete(_) => Err(SqlError::Unsupported { command: "delete".into() }),
+        pgp::Stmt::CreateTable(_) => Err(SqlError::Unsupported { command: "create table".into() }),
+        pgp::Stmt::DropTable(_) => Err(SqlError::Unsupported { command: "drop table".into() }),
+        pgp::Stmt::Explain(_) => Err(SqlError::Unsupported { command: "explain".into() }),
+    }
+}
+
+/// The schema qualifier must be `public` or absent. PG resolves an
+/// unqualified name through search_path (whose first user entry is
+/// public) and answers any OTHER qualifier with 42P01 naming the
+/// QUALIFIED relation — the fixed schema must not accept a reference to
+/// a scope it does not have and silently write/read the public object.
+fn check_schema(t: &pgp::TableRef) -> Result<(), SqlError> {
+    match &t.schema {
+        None => Ok(()),
+        Some(s) if s == "public" => Ok(()),
+        Some(s) => Err(SqlError::UndefinedTable { name: format!("{s}.{}", t.name) }),
     }
 }
 
 fn resolve_insert(ins: &pgp::Insert) -> Result<Stmt, SqlError> {
-    if ins.table != "debug_table" {
-        return Err(SqlError::UndefinedTable { name: ins.table.clone() });
+    check_schema(&ins.table)?;
+    if ins.table.name != "debug_table" {
+        return Err(SqlError::UndefinedTable { name: ins.table.name.clone() });
     }
-    match ins.values.as_slice() {
-        [pgp::Value::Int(id), pgp::Value::Text(val)] if *id >= i32::MIN as i64 && *id <= i32::MAX as i64 => {
-            Ok(Stmt::Insert {
-                id: *id as i32,
-                val: val.clone(),
-            })
-        }
+    // The debug slice's shape: one VALUES row of exactly two cells (id,
+    // val) — no column list, no params, no DEFAULT.
+    match ins.rows.as_slice() {
+        [row] => match row.as_slice() {
+            [
+                pgp::InsertValue::Const(pgp::Value::Int(id)),
+                pgp::InsertValue::Const(pgp::Value::Text(val)),
+            ]
+                if *id >= i32::MIN as i64 && *id <= i32::MAX as i64 =>
+            {
+                Ok(Stmt::Insert {
+                    id: *id as i32,
+                    val: val.clone(),
+                })
+            }
+            _ => Err(SqlError::Unsupported { command: "insert".into() }),
+        },
         _ => Err(SqlError::Unsupported { command: "insert".into() }),
     }
 }
@@ -375,7 +410,9 @@ fn resolve_insert(ins: &pgp::Insert) -> Result<Stmt, SqlError> {
 fn resolve_create_database(name: &str, options: &[pgp::DbOption]) -> Result<Stmt, SqlError> {
     let affinity = match options {
         [] => None,
-        [opt] if opt.name.eq_ignore_ascii_case("numa_affinity") => {
+        // Exact match: PG's lexer downcases UNQUOTED identifiers only, so
+        // a quoted `"NUMA_AFFINITY"` is a different (unknown) option name.
+        [opt] if opt.name == "numa_affinity" => {
             Some(numa_affinity_value(opt.value.as_ref())?)
         }
         _ => return Err(SqlError::Unsupported { command: "create database".into() }),
@@ -396,7 +433,10 @@ fn resolve_alter_database_set(
     parameter: &str,
     value: Option<&pgp::Value>,
 ) -> Result<Stmt, SqlError> {
-    if parameter.eq_ignore_ascii_case("numa_affinity") {
+    // Exact match — same quoted-identifier law as the CREATE path (GUC
+    // NAMES in PG are downcased unquoted identifiers; a quoted-case
+    // variant is an unknown parameter).
+    if parameter == "numa_affinity" {
         let affinity = numa_affinity_value(value)?;
         return Ok(Stmt::AlterDatabaseAffinity {
             name: name.to_owned(),
@@ -409,8 +449,7 @@ fn resolve_alter_database_set(
 /// The `numa_affinity` option's value: the two cluster modes, or 22023
 /// with the value as written (non-text values render, since the caller
 /// named a real parameter with a wrong-typed value).
-fn numa_affinity_value(value: Option<&pgp::Value>) -> Result<NumaAffinity, SqlError> {
-    let invalid = |value: String| {
+fn numa_affinity_value(value: Option<&pgp::Value>) -> Result<NumaAffinity, SqlError> {    let invalid = |value: String| {
         Err(SqlError::InvalidParameterValue {
             parameter: "numa_affinity".into(),
             value,
@@ -430,24 +469,26 @@ fn numa_affinity_value(value: Option<&pgp::Value>) -> Result<NumaAffinity, SqlEr
 }
 
 fn resolve_select(sel: &pgp::Select) -> Result<Stmt, SqlError> {
+    // ORDER BY / LIMIT / OFFSET: the widened parser models them but the
+    // fixed-schema engine does not serve them — 0A000, for BOTH the FROM
+    // and the bare-function forms (`SELECT debug_worker() LIMIT 0` must
+    // not serve the row PG would suppress).
+    if !sel.order_by.is_empty() || sel.limit.is_some() || sel.offset.is_some() {
+        return Err(SqlError::Unsupported { command: "select".into() });
+    }
     let Some(table) = &sel.from else {
         // A bare SELECT (no FROM): the slice knows two — the debug
         // function calls. `SELECT 1` and friends parse; they are just
-        // not executable here.
+        // not executable here. Quoted names keep their case (PG's lexer
+        // downcases unquoted identifiers only), so the match is exact.
         return match (sel.targets.as_slice(), &sel.filter) {
-            ([pgp::Target::Function { name }], None)
-                if name.eq_ignore_ascii_case("debug_worker") =>
-            {
+            ([pgp::Target::Function { name }], None) if name == "debug_worker" => {
                 Ok(Stmt::DebugWorker)
             }
-            ([pgp::Target::Function { name }], None)
-                if name.eq_ignore_ascii_case("debug_roles") =>
-            {
+            ([pgp::Target::Function { name }], None) if name == "debug_roles" => {
                 Ok(Stmt::DebugRoles)
             }
-            ([pgp::Target::Function { name }], None)
-                if name.eq_ignore_ascii_case("debug_databases") =>
-            {
+            ([pgp::Target::Function { name }], None) if name == "debug_databases" => {
                 Ok(Stmt::DebugDatabases)
             }
             _ => Err(SqlError::Unsupported { command: "select".into() }),
@@ -455,7 +496,9 @@ fn resolve_select(sel: &pgp::Select) -> Result<Stmt, SqlError> {
     };
 
     // Catalog stand-in: which fixed relation, and which columns exist on
-    // it. A real catalog arrives with Phase 3.
+    // it. A real catalog arrives with Phase 3; the schema qualifier obeys
+    // the same law as INSERT's (public or absent — 42P01 otherwise).
+    check_schema(table)?;
     let kind = match table.name.as_str() {
         "debug_table" => TableKind::Debug,
         "demo" => TableKind::Demo,
@@ -467,8 +510,14 @@ fn resolve_select(sel: &pgp::Select) -> Result<Stmt, SqlError> {
     let mut cols = Vec::new();
     for target in &sel.targets {
         match target {
-            pgp::Target::Star => {
+            pgp::Target::Star { table } => {
                 if !cols.is_empty() {
+                    return Err(SqlError::Unsupported { command: "select".into() });
+                }
+                // A qualified star (`zz.*`) names an alias binding the
+                // fixed schema does not have — same law as the qualified
+                // filter column: refused, never silently de-qualified.
+                if table.is_some() {
                     return Err(SqlError::Unsupported { command: "select".into() });
                 }
                 match kind {
@@ -476,16 +525,26 @@ fn resolve_select(sel: &pgp::Select) -> Result<Stmt, SqlError> {
                     TableKind::Demo => cols.extend([Col::Id, Col::Payload]),
                 }
             }
-            pgp::Target::Column(name) => match (kind, name.as_str()) {
-                (TableKind::Debug, "id") => cols.push(Col::Id),
-                (TableKind::Debug, "val") => cols.push(Col::Val),
-                (TableKind::Demo, "id") => cols.push(Col::Id),
-                (TableKind::Demo, "payload") => cols.push(Col::Payload),
-                // Cross-table columns are exactly what a catalog would
-                // call undefined.
-                (_, other) => return Err(SqlError::UndefinedColumn { name: other.to_owned() }),
-            },
-            pgp::Target::Function { .. } | pgp::Target::Unsupported => {
+            pgp::Target::Column { name, table, alias } => {
+                // Qualified and aliased targets are the analyzer's 0A000
+                // surface — the fixed-schema engine has neither.
+                if table.is_some() || alias.is_some() {
+                    return Err(SqlError::Unsupported { command: "select".into() });
+                }
+                match (kind, name.as_str()) {
+                    (TableKind::Debug, "id") => cols.push(Col::Id),
+                    (TableKind::Debug, "val") => cols.push(Col::Val),
+                    (TableKind::Demo, "id") => cols.push(Col::Id),
+                    (TableKind::Demo, "payload") => cols.push(Col::Payload),
+                    // Cross-table columns are exactly what a catalog would
+                    // call undefined.
+                    (_, other) => return Err(SqlError::UndefinedColumn { name: other.to_owned() }),
+                }
+            }
+            pgp::Target::Function { .. }
+            | pgp::Target::Unsupported
+            | pgp::Target::Const(_)
+            | pgp::Target::Param(_) => {
                 return Err(SqlError::Unsupported { command: "select".into() });
             }
         }
@@ -493,15 +552,27 @@ fn resolve_select(sel: &pgp::Select) -> Result<Stmt, SqlError> {
 
     let filter = match &sel.filter {
         None => None,
-        Some(pgp::Condition::Eq { left, right }) => {
+        Some(pgp::Expr::Compare { op: pgp::CmpOp::Eq, left, right }) => {
             // Normalize either written order to (column, constant).
-            let (column, value) = match (left, right) {
-                (pgp::Operand::Column(c), pgp::Operand::Const(v))
-                | (pgp::Operand::Const(v), pgp::Operand::Column(c)) => (c, v),
+            let (column, value) = match (left.as_ref(), right.as_ref()) {
+                (pgp::Expr::Column { table, name: c }, pgp::Expr::Const(v))
+                | (pgp::Expr::Const(v), pgp::Expr::Column { table, name: c }) => {
+                    // A qualified filter column (`t.id`) is the analyzer's
+                    // surface — same law as the target handling above: the
+                    // fixed schema has no aliases to qualify with, and PG
+                    // answers `zz.id` with missing-FROM 42P01.
+                    if table.is_some() {
+                        return Err(SqlError::Unsupported { command: "select".into() });
+                    }
+                    (c, v)
+                }
                 _ => return Err(SqlError::Unsupported { command: "select".into() }),
             };
-            let col = column.to_ascii_lowercase();
-            match (col.as_str(), value) {
+            // Names arrive exactly as PG's lexer produced them (unquoted
+            // identifiers are already downcased; quoted keep their case)
+            // — matching must be exact or `"ID"` would resolve like `id`,
+            // a column PG does not have.
+            match (column.as_str(), value) {
                 ("id", pgp::Value::Int(n))
                     if *n >= i32::MIN as i64 && *n <= i32::MAX as i64 =>
                 {
@@ -510,11 +581,11 @@ fn resolve_select(sel: &pgp::Select) -> Result<Stmt, SqlError> {
                 // Known column, unmodelable comparison (e.g. val = 'x'):
                 // unsupported, not a column error.
                 ("id", _) | ("val", _) => {
-                    Err(SqlError::Unsupported { command: "select".into() })?
+                    return Err(SqlError::Unsupported { command: "select".into() });
                 }
                 // Not a column of the fixed schema: the 42703 a real
                 // catalog would raise.
-                (_, _) => Err(SqlError::UndefinedColumn { name: column.clone() })?,
+                (_, _) => return Err(SqlError::UndefinedColumn { name: column.clone() }),
             }
         }
         Some(_) => return Err(SqlError::Unsupported { command: "select".into() }),
@@ -608,6 +679,21 @@ mod tests {
             parse("ALTER DATABASE oltp SET work_mem = '64MB'").unwrap_err().code(),
             "0A000"
         );
+        // Quoted identifiers keep their case — `"NUMA_AFFINITY"` is an
+        // UNKNOWN option/parameter (PG's lexer downcases unquoted only),
+        // never a case-insensitive match for the real one.
+        assert_eq!(
+            parse(r#"CREATE DATABASE q WITH "NUMA_AFFINITY" = 'single'"#)
+                .unwrap_err()
+                .code(),
+            "0A000"
+        );
+        assert_eq!(
+            parse(r#"ALTER DATABASE oltp SET "NUMA_AFFINITY" = 'cross'"#)
+                .unwrap_err()
+                .code(),
+            "0A000"
+        );
         assert_eq!(parse("SELECT debug_databases()"), Ok(Stmt::DebugDatabases));
         assert_eq!(
             parse("INSERT INTO debug_table VALUES (1, 'hello')"),
@@ -646,6 +732,87 @@ mod tests {
             parse("SELECT id FROM debug_table WHERE id = -7"),
             Ok(Stmt::Select { table: TableKind::Debug, cols: vec![Col::Id], filter: Some(-7) })
         );
+    }
+
+    #[test]
+    fn filter_columns_obey_the_identifier_laws() {
+        // A qualified filter column would need an alias binding — the
+        // fixed schema has none, and PG answers `t.id` with missing-FROM
+        // 42P01. Refused, never silently de-qualified.
+        assert_eq!(parse("SELECT val FROM debug_table WHERE t.id = 5").unwrap_err().code(), "0A000");
+        assert_eq!(
+            parse("SELECT * FROM debug_table AS tt WHERE debug_table.id = 5")
+                .unwrap_err()
+                .code(),
+            "0A000",
+            "the alias replaces the table-name binding; the qualified form is unbound"
+        );
+        // PG's lexer downcases UNQUOTED identifiers only — quoted keep
+        // their case, and `"ID"` is a column the fixed schema does not
+        // have (42703), not a case-insensitive match for `id`.
+        assert_eq!(
+            parse("SELECT val FROM debug_table WHERE ID = 5"),
+            Ok(Stmt::Select { table: TableKind::Debug, cols: vec![Col::Val], filter: Some(5) })
+        );
+        assert_eq!(
+            parse(r#"SELECT id FROM debug_table WHERE "ID" = 5"#).unwrap_err().code(),
+            "42703"
+        );
+    }
+
+    #[test]
+    fn bare_selects_obey_the_clause_refusal_and_name_case() {
+        // B2: the bare-function form must refuse ORDER BY/LIMIT/OFFSET
+        // like the FROM form — `LIMIT 0` serving the row PG would
+        // suppress is a wrong result.
+        assert_eq!(parse("SELECT debug_worker() LIMIT 0").unwrap_err().code(), "0A000");
+        assert_eq!(parse("SELECT debug_roles() ORDER BY 1").unwrap_err().code(), "0A000");
+        assert_eq!(parse("SELECT debug_databases() OFFSET 1").unwrap_err().code(), "0A000");
+        // B9: quoted function names keep their case — `"DEBUG_WORKER"` is
+        // not the function the engine serves (PG: 42883).
+        assert!(parse(r#"SELECT "DEBUG_WORKER"()"#).is_err());
+        // Unquoted stays lexer-downcased and resolves.
+        assert_eq!(parse("select DEBUG_ROLES()"), Ok(Stmt::DebugRoles));
+    }
+
+    #[test]
+    fn qualified_star_refuses() {
+        // B3: `zz.*` names an alias binding the fixed schema does not
+        // have — PG answers 42P01 missing FROM-clause entry; the engine
+        // refuses rather than expanding the wrong scope.
+        assert_eq!(parse("SELECT zz.* FROM debug_table").unwrap_err().code(), "0A000");
+        // The unqualified star still expands.
+        assert_eq!(
+            parse("SELECT debug_table.* FROM debug_table").unwrap_err().code(),
+            "0A000"
+        );
+    }
+
+    #[test]
+    fn schema_qualifiers_obey_the_search_path_law() {
+        // `public.x` is the same relation as `x` (search_path's first user
+        // entry); ANY other qualifier names a relation that does not exist
+        // — 42P01 with the QUALIFIED name, and never a silent read/write
+        // of the public object.
+        assert_eq!(
+            parse("INSERT INTO public.debug_table VALUES (1, 'x')"),
+            Ok(Stmt::Insert { id: 1, val: "x".into() }),
+            "the public qualifier resolves like the bare name"
+        );
+        let err = parse("INSERT INTO nosuch.debug_table VALUES (1, 'x')").unwrap_err();
+        assert_eq!(err.code(), "42P01");
+        assert_eq!(
+            err.to_string(),
+            "relation \"nosuch.debug_table\" does not exist",
+            "PG names the qualified relation"
+        );
+        assert_eq!(
+            parse("SELECT * FROM public.debug_table"),
+            Ok(Stmt::Select { table: TableKind::Debug, cols: vec![Col::Id, Col::Val], filter: None }),
+            "the public qualifier resolves like the bare name"
+        );
+        let err = parse("SELECT * FROM nosuch.demo").unwrap_err();
+        assert_eq!(err.code(), "42P01");
     }
 
     #[test]

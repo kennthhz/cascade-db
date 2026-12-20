@@ -226,7 +226,9 @@ fn subset_errors_carry_pg_sqlstates_and_failed_txn_refuses() {
     );
 
     // Aborted transaction: statement fails → everything until ROLLBACK is
-    // refused with 25P02, then the connection recovers.
+    // refused with 25P02, then the connection recovers. BEGIN is PG's
+    // exception: it completes with a WARNING (25001) and the state stays
+    // aborted — never a fresh transaction.
     c.simple_query("BEGIN").expect("begin");
     assert_eq!(
         sqlstate(c.simple_query("SELECT * FROM nope").unwrap_err()),
@@ -238,19 +240,23 @@ fn subset_errors_carry_pg_sqlstates_and_failed_txn_refuses() {
         "25P02",
         "post-abort statements are refused"
     );
+    c.simple_query("BEGIN")
+        .expect("BEGIN in an aborted txn completes with a warning, like PG");
     assert_eq!(
-        sqlstate(c.simple_query("BEGIN").unwrap_err()),
+        sqlstate(c.simple_query("SELECT * FROM debug_table").unwrap_err()),
         "25P02",
-        "nested begin refused while aborted"
+        "the txn is still aborted after the warned BEGIN"
     );
     c.simple_query("ROLLBACK")
         .expect("rollback clears the abort");
     c.simple_query("SELECT * FROM debug_table")
         .expect("connection recovered after rollback");
 
-    // COMMIT with nothing open is a real error; COMMIT of an aborted txn
-    // rolls back (PG semantics).
-    assert_eq!(sqlstate(c.simple_query("COMMIT").unwrap_err()), "25P01");
+    // COMMIT with nothing open "does no harm" (PG: warning 25P01 + normal
+    // CommandComplete); COMMIT of an aborted txn rolls back (PG semantics).
+    c.simple_query("COMMIT")
+        .expect("idle COMMIT completes with a warning, like PG");
+    c.simple_query("ROLLBACK").expect("idle ROLLBACK likewise");
     c.simple_query("BEGIN").expect("begin 2");
     c.simple_query("SELECT * FROM nope").expect_err("abort it");
     c.simple_query("COMMIT")

@@ -11,3 +11,4 @@ description = "PostgreSQL type system with wire-format parity. §4.2."
 [dependencies]
 cascade-types     = { workspace = true }
 cascade-error     = { workspace = true }
+thiserror         = { workspace = true }

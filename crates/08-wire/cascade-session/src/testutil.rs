@@ -43,7 +43,14 @@ pub struct FakeQueryService {
 
 impl FakeQueryService {
     fn is_exit_stmt(upper: &str) -> bool {
-        upper == "COMMIT" || upper == "ROLLBACK" || upper == "END"
+        // BEGIN is an exit too: in an ABORTED transaction PG answers it
+        // with a warning (25001) and the state STAYS aborted — never a
+        // fresh transaction, never the 25P02 refusal.
+        upper == "COMMIT"
+            || upper == "ROLLBACK"
+            || upper == "END"
+            || upper == "BEGIN"
+            || upper == "START TRANSACTION"
     }
 }
 
@@ -118,27 +125,40 @@ impl QueryService for FakeQueryService {
             )));
         }
 
-        // Transaction control — the engine's to own.
+        // Transaction control — the engine's to own. PG's warnings ride
+        // SUCCESSFUL commands: nested BEGIN (25001), COMMIT/ROLLBACK with
+        // nothing open (25P01) complete normally after a NoticeResponse.
         if upper == "BEGIN" || upper == "START TRANSACTION" {
             if self.txn == FakeTxn::InTxn {
-                return Err(Box::new(ErrorFields::error(
-                    "25001",
-                    "there is already a transaction in progress",
-                )));
+                return Ok(ExecOutcome::Txn {
+                    committed: false,
+                    status: cascade_pgwire::TxnStatus::InTxn,
+                    tag: "BEGIN".into(),
+                    warning: Some((
+                        "25001".into(),
+                        "there is already a transaction in progress".into(),
+                    )),
+                });
             }
             self.txn = FakeTxn::InTxn;
             return Ok(ExecOutcome::Txn {
                 committed: true,
                 status: cascade_pgwire::TxnStatus::InTxn,
                 tag: "BEGIN".into(),
+                warning: None,
             });
         }
         if upper == "COMMIT" || upper == "END" {
             if self.txn == FakeTxn::Idle {
-                return Err(Box::new(ErrorFields::error(
-                    "25P01",
-                    "there is no transaction in progress",
-                )));
+                return Ok(ExecOutcome::Txn {
+                    committed: true,
+                    status: cascade_pgwire::TxnStatus::Idle,
+                    tag: "COMMIT".into(),
+                    warning: Some((
+                        "25P01".into(),
+                        "there is no transaction in progress".into(),
+                    )),
+                });
             }
             if self.txn == FakeTxn::Failed {
                 // COMMIT acts as ROLLBACK (PG parity).
@@ -148,6 +168,7 @@ impl QueryService for FakeQueryService {
                     committed: false,
                     status: cascade_pgwire::TxnStatus::Idle,
                     tag: "ROLLBACK".into(),
+                    warning: None,
                 });
             }
             self.txn = FakeTxn::Idle;
@@ -156,14 +177,20 @@ impl QueryService for FakeQueryService {
                 committed: true,
                 status: cascade_pgwire::TxnStatus::Idle,
                 tag: "COMMIT".into(),
+                warning: None,
             });
         }
         if upper == "ROLLBACK" {
             if self.txn == FakeTxn::Idle {
-                return Err(Box::new(ErrorFields::error(
-                    "25P01",
-                    "there is no transaction in progress",
-                )));
+                return Ok(ExecOutcome::Txn {
+                    committed: false,
+                    status: cascade_pgwire::TxnStatus::Idle,
+                    tag: "ROLLBACK".into(),
+                    warning: Some((
+                        "25P01".into(),
+                        "there is no transaction in progress".into(),
+                    )),
+                });
             }
             self.txn = FakeTxn::Idle;
             self.rollbacks += 1;
@@ -171,6 +198,7 @@ impl QueryService for FakeQueryService {
                 committed: false,
                 status: cascade_pgwire::TxnStatus::Idle,
                 tag: "ROLLBACK".into(),
+                warning: None,
             });
         }
 

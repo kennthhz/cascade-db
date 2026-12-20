@@ -116,6 +116,12 @@ pub enum ExecOutcome {
         committed: bool,
         status: TxnStatus,
         tag: String,
+        /// PG's transaction-control warnings ride alongside a SUCCESSFUL
+        /// command: `COMMIT`/`ROLLBACK` with nothing open and nested
+        /// `BEGIN` complete normally (CommandComplete) after a
+        /// NoticeResponse carrying (SQLSTATE, message) — 25P01/25001.
+        /// `None` for the ordinary paths.
+        warning: Option<(String, String)>,
     },
     CopyIn {
         format: CopyFormat,

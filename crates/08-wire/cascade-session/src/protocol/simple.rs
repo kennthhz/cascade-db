@@ -82,8 +82,9 @@ where
                 committed,
                 status,
                 tag,
+                warning,
             }) => {
-                apply_txn_outcome(conn, state, committed, status, &tag)?;
+                apply_txn_outcome(conn, state, committed, status, &tag, warning)?;
             }
             Ok(other) => {
                 let is_copy_in = matches!(other, ExecOutcome::CopyIn { .. });

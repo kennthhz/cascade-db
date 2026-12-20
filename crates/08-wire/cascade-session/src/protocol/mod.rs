@@ -4,7 +4,7 @@ pub mod copy;
 pub mod extended;
 pub mod simple;
 
-use cascade_pgwire::{BackendMsg, ErrorFields, FormatCode, PgConnection, TxnStatus, WireError};
+use cascade_pgwire::{BackendMsg, ErrorFields, FormatCode, PgConnection, Severity, TxnStatus, WireError};
 use futures_lite::{AsyncRead, AsyncWrite};
 
 use crate::{
@@ -59,7 +59,10 @@ pub async fn emit_exec_outcome<S: AsyncRead + AsyncWrite + Unpin>(
         }
         // Transaction outcomes are emitted by `apply_txn_outcome` (which
         // also mirrors session state) — never through this path.
-        ExecOutcome::Txn { tag, .. } => {
+        ExecOutcome::Txn { tag, warning, .. } => {
+            if let Some((code, message)) = warning {
+                conn.queue(&BackendMsg::NoticeResponse(warning_fields(code, message)))?;
+            }
             conn.queue(&BackendMsg::CommandComplete(tag))?;
         }
         ExecOutcome::Command(tag) => {
@@ -132,7 +135,13 @@ pub fn apply_txn_outcome<S: AsyncRead + AsyncWrite + Unpin>(
     committed: bool,
     status: TxnStatus,
     tag: &str,
+    warning: Option<(String, String)>,
 ) -> Result<(), WireError> {
+    // PG's transaction-control warnings ride a SUCCESSFUL command:
+    // NoticeResponse (severity WARNING) before the CommandComplete.
+    if let Some((code, message)) = warning {
+        conn.queue(&BackendMsg::NoticeResponse(warning_fields(code, message)))?;
+    }
     let diffs = match (state.txn_status, status, committed) {
         // A transaction actually ended: drive the GUC stack by HOW it ended.
         (_, TxnStatus::Idle, true) => state.gucs.on_commit(),
@@ -145,6 +154,15 @@ pub fn apply_txn_outcome<S: AsyncRead + AsyncWrite + Unpin>(
     }
     state.txn_status = status;
     conn.queue(&BackendMsg::CommandComplete(tag.to_owned()))
+}
+
+/// A WARNING-severity NoticeResponse — PG's transaction-control warnings
+/// (25P01/25001) are warnings, not notices; the severity string is what
+/// libpq/psql renders.
+fn warning_fields(code: String, message: String) -> ErrorFields {
+    let mut f = ErrorFields::error(code, message);
+    f.severity = Severity::Warning;
+    f
 }
 
 /// Handles session-level commands (`DISCARD ALL`, `RESET ALL`, `DEALLOCATE ALL`) if matched.

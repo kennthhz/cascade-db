@@ -127,7 +127,9 @@ impl DebugEngine {
         }
 
         // Aborted transaction: every statement but ROLLBACK is refused (PG
-        // 25P02); COMMIT acts as ROLLBACK.
+        // 25P02); COMMIT acts as ROLLBACK. BEGIN is the PG exception: it
+        // warns (25001 "already in progress") and leaves the state ABORTED
+        // — never a fresh transaction.
         if self.txn == EngineTxn::Failed && !matches!(stmt, Stmt::Rollback) {
             if stmt == Stmt::Commit {
                 self.pending.clear();
@@ -137,6 +139,18 @@ impl DebugEngine {
                     committed: false,
                     status: TxnStatus::Idle,
                     tag: "ROLLBACK".into(),
+                    warning: None,
+                });
+            }
+            if stmt == Stmt::Begin {
+                return Ok(ExecOutcome::Txn {
+                    committed: false,
+                    status: TxnStatus::FailedTxn,
+                    tag: "BEGIN".into(),
+                    warning: Some((
+                        "25001".into(),
+                        "there is already a transaction in progress".into(),
+                    )),
                 });
             }
             return Err(err_field(
@@ -148,23 +162,44 @@ impl DebugEngine {
         match stmt {
             Stmt::Empty => Ok(ExecOutcome::Command(String::new())),
             Stmt::Begin => {
+                // PG: a nested BEGIN provokes a warning and the state of
+                // the transaction is NOT affected (sql-begin.html) — the
+                // command completes, it does not error.
                 if self.txn == EngineTxn::InTxn {
-                    return Err(err_field(
-                        "25001",
-                        "there is already a transaction in progress",
-                    ));
+                    return Ok(ExecOutcome::Txn {
+                        committed: false,
+                        status: TxnStatus::InTxn,
+                        tag: "BEGIN".into(),
+                        warning: Some((
+                            "25001".into(),
+                            "there is already a transaction in progress".into(),
+                        )),
+                    });
                 }
                 self.txn = EngineTxn::InTxn;
                 Ok(ExecOutcome::Txn {
                     committed: true,
                     status: TxnStatus::InTxn,
                     tag: "BEGIN".into(),
+                    warning: None,
                 })
             }
             Stmt::Commit => {
                 match self.txn {
                     EngineTxn::Idle => {
-                        return Err(err_field("25P01", "there is no transaction in progress"));
+                        // PG: COMMIT with nothing open "does no harm" — a
+                        // warning (25P01) and a normal CommandComplete
+                        // (sql-commit.html), never an error. Driver
+                        // teardown issues this routinely.
+                        return Ok(ExecOutcome::Txn {
+                            committed: true,
+                            status: TxnStatus::Idle,
+                            tag: "COMMIT".into(),
+                            warning: Some((
+                                "25P01".into(),
+                                "there is no transaction in progress".into(),
+                            )),
+                        });
                     }
                     EngineTxn::InTxn => {
                         // FR-27 order: WAL append → fdatasync → *then*
@@ -187,11 +222,21 @@ impl DebugEngine {
                     committed: true,
                     status: TxnStatus::Idle,
                     tag: "COMMIT".into(),
+                    warning: None,
                 })
             }
             Stmt::Rollback => {
                 if self.txn == EngineTxn::Idle {
-                    return Err(err_field("25P01", "there is no transaction in progress"));
+                    // PG: same "does no harm" law as COMMIT-when-idle.
+                    return Ok(ExecOutcome::Txn {
+                        committed: false,
+                        status: TxnStatus::Idle,
+                        tag: "ROLLBACK".into(),
+                        warning: Some((
+                            "25P01".into(),
+                            "there is no transaction in progress".into(),
+                        )),
+                    });
                 }
                 self.pending.clear();
                 self.txn = EngineTxn::Idle;
@@ -200,6 +245,7 @@ impl DebugEngine {
                     committed: false,
                     status: TxnStatus::Idle,
                     tag: "ROLLBACK".into(),
+                    warning: None,
                 })
             }
             Stmt::Insert { id, val } => {

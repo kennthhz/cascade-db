@@ -10,6 +10,10 @@
 
 #![allow(dead_code)]
 
+pub mod wire;
+
+pub use wire::{compare as compare_wire, SqlValue as WireValue, ValueError as WireValueError};
+
 use cascade_types::VersionWord;
 
 /// PG type OID — matches PostgreSQL's reserved range for built-in types.
@@ -19,6 +23,7 @@ pub struct TypeOid(pub u32);
 /// Well-known type OIDs (match upstream PG).
 pub mod oid {
     use super::TypeOid;
+    pub const BOOL: TypeOid = TypeOid(16);
     pub const INT2: TypeOid = TypeOid(21);
     pub const INT4: TypeOid = TypeOid(23);
     pub const INT8: TypeOid = TypeOid(20);
