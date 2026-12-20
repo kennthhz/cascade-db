@@ -16,6 +16,7 @@ members = [
     "crates/02-storage/cascade-pagestore",
     # 03-memory
     "crates/03-memory/cascade-bpm",
+    "crates/03-memory/cascade-memkit",
     # 04-txn
     "crates/04-txn/cascade-mvcc",
     "crates/04-txn/cascade-undo",
@@ -106,6 +107,7 @@ cascade-logstore    = { path = "crates/02-storage/cascade-logstore" }
 cascade-redo        = { path = "crates/02-storage/cascade-redo" }
 cascade-pagestore   = { path = "crates/02-storage/cascade-pagestore" }
 cascade-bpm       = { path = "crates/03-memory/cascade-bpm" }
+cascade-memkit    = { path = "crates/03-memory/cascade-memkit" }
 cascade-mvcc      = { path = "crates/04-txn/cascade-mvcc" }
 cascade-undo      = { path = "crates/04-txn/cascade-undo" }
 cascade-page      = { path = "crates/05-access/cascade-page" }

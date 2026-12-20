@@ -1,0 +1,20 @@
+[package]
+name        = "cascade-memkit"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "Working-memory kit: memory classes, per-statement arenas, per-core buffer pools, byte meters, and the boot-time ledger (memory-requirements FR-3.x / FR-4.x)."
+
+[dependencies]
+# L0 foundation only (design §1's authoritative allowed set):
+# cascade-sysview-api and cascade-rt-api join when T7.3/T6.5 need them.
+cascade-types     = { workspace = true }
+cascade-telemetry = { workspace = true }
+arc-swap          = { workspace = true }
+libc              = { workspace = true }
+
+[dev-dependencies]
+static_assertions = { workspace = true }
