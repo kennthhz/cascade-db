@@ -658,7 +658,7 @@ The contract is designed together with the row header and index entry formats (W
 - The cache is shared per NUMA node and reachable by every core of the scope's core set (architecture D1), which replaces HLD v2's one cache per core.
 - *Invariants.* For every cached page P, every record for P that ends at or below P's page LSN has been applied, and none above. A page fetched at LSN L reflects exactly the records for that page that end at or below L. Dropping any page whose page LSN is at or below the durable LSN loses nothing.
 - *M8 note:* the v1 pool adds one carve-out to the rule above: unlogged changes (an image modified with no page LSN) are never evictable — the log cannot rebuild them, so an eviction would lose them outright, not just on a crash. The pool refuses them; the cost is pool pressure.
-- *Open questions.* Latching for B-tree splits and merges across pages; memory pressure when the durable LSN lags, and the backpressure it puts on writers. The v1 pool's whole answer is eviction's refusal (`PoolFull` when the only victims are undurable).
+- *Open questions.* Latching for B-tree splits and merges across pages. *Answered (2026-12-19, memory design §3.4):* memory pressure when the durable LSN lags — the mini-transaction seam enforces a per-scope cap on undurable frames and backs writers off with a bounded durability wait (`LogStalled` on timeout); eviction's refusal (`PoolFull`) stays the last resort.
 
 ### 12.6. Durability, failover and recovery without checkpoints
 

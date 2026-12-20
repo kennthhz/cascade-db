@@ -209,6 +209,7 @@ Every component in the architecture is listed here with its single responsibilit
 | L0 | `cascade-types` | Shared identifiers and value types, and the operation context. |
 | L0 | `cascade-error` | Mapping every contract's errors to PostgreSQL SQLSTATE codes. |
 | L0 | `cascade-telemetry` | Spans, metrics, structured logs, and the usage reports that the governor reads. |
+| L0 | `cascade-memkit` | The working-memory kit: statement arenas, per-core buffer pools, byte meters, the boot-time memory ledger, and the memory sysviews (memory design, crates/03-memory/AI). |
 | L0 | `cascade-sysview-api` | The contract through which any component publishes live state as a system view. |
 | L0 | `cascade-rt-api` | The executor handle: per-core tasks, cross-core work, connection hand-off, clocks and cooperative yielding. |
 | L0 | `cascade-net-api` | Messaging between nodes, and outbound client connections. |
@@ -451,7 +452,8 @@ pub trait Log {                                      // Send + Sync on the leade
 - *Follower mode.* On a follower or read replica, the cache accepts record groups from its `FollowerFeed` in `cascade-logship` instead of from local mini-transactions. It applies them only to resident pages, only up to the durable LSN, and one whole group at a time.
 - *Its dependency on durability.* The cache defines a narrow `DurableLsn` contract, the successor of today's `WalDurability` gate. The log implements it on a leader, and log shipping implements it on a follower.
 - *Thread affinity (open decision D1).* The implemented buffer pool is shared per NUMA node (ADR-0003), while HLD v2 §8 has one cache per core owned by the scope's core. Because a database or table may now run on a set of cores (Section 4.8), the cache must be shareable by every core in that set, which favors the shared per-NUMA design. Under Rule 10 this choice is part of the contract and must be made before the contract is frozen (§10, D1).
-- *Tests.* The existing pool tests, plus conformance tests for the durable-LSN eviction rule, refetch at the durable LSN, mini-transaction atomicity under a simulated crash, and follower-mode application, all against in-memory fakes.
+- *Write backpressure.* The mini-transaction seam enforces a per-scope cap on frames whose page LSN is above the durable LSN; a group that would exceed the cap waits — bounded — for durability, and fails with a distinct transient error on timeout. `PoolFull` remains the ladder's honest last resort (memory design §3.4, storage §12.5).
+- *Tests.* The existing pool tests, plus conformance tests for the durable-LSN eviction rule, refetch at the durable LSN, mini-transaction atomicity under a simulated crash, and follower-mode application, all against in-memory fakes. The lookup API carries an `AccessHint` (reserved for the scan ring — memory design §3.2).
 
 **`cascade-logship`: log shipping to followers (new).**
 

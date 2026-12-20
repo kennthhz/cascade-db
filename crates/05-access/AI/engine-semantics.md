@@ -44,7 +44,7 @@ Terms are defined in the glossary of the layer design (§3).
 **Open questions (carried to the index-organized engine's detailed design)**
 
 * B-tree structure-change atomicity and latching, and how structure-change redo stays page-local. The tree mechanism's design answers the mechanism half (btree design §3, §5); the IOT side is still open.
-* Undo segment layout (per transaction, per core, or shared) and how recovery finds in-flight transactions' undo without a checkpoint.
+* Undo segment layout (per transaction, per core, or shared) and how recovery finds in-flight transactions' undo without a checkpoint. *Memory half answered (2026-12-19, memory design §7.2, M-3):* segments are per write core, per scope — no cross-core stamp contention, NUMA-local chains; the purge and recovery halves stay with the IOT design.
 * Long-running readers holding back purge (cleanup watermark across scopes and replicas).
 * Row size limit before TOAST kicks in.
 
