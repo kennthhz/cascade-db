@@ -12,6 +12,11 @@ description = "Userspace Buffer Pool Manager. Pillar §3.5. Per-database page ac
 cascade-types       = { workspace = true }
 cascade-telemetry   = { workspace = true }
 cascade-storage-api = { workspace = true }
+cascade-redo        = { workspace = true }
+cascade-wal-format  = { workspace = true }
+cascade-page        = { workspace = true }
+arc-swap            = { workspace = true }
+cascade-memkit      = { workspace = true }
 libc                = { workspace = true }
 
 [dev-dependencies]

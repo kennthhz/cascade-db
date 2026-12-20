@@ -81,14 +81,19 @@
 //! The durable-LSN view is injected at construction: the pool never
 //! depends on the log store — the runtime glues the two together.
 
+pub mod mini_txn;
+
 use std::{
     collections::HashMap,
     io,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock, Weak,
     },
 };
+
+use arc_swap::ArcSwap;
+use cascade_memkit::pool::{current_core, BufPool, PooledBuf};
 
 use cascade_storage_api::{DurableLsn, OpCtx, PageKey, PageSource, StoreError};
 use cascade_types::{AlignedBuf, DatabaseId, Lsn, PageId, ScopeId, PAGE_SIZE};
@@ -113,6 +118,11 @@ pub fn page_hash(page_id: &PageId) -> u64 {
     mix(&mut h, &page_id.db.0.to_le_bytes());
     mix(&mut h, &page_id.segment.0.to_le_bytes());
     mix(&mut h, &page_id.page_no.to_le_bytes());
+    // The page kind (T1.1, decision M-8) joins the frozen hash so an undo
+    // page and a data page of the same (db, segment, page_no) never share a
+    // pool slot. Kind was added pre-data: no persisted placement exists to
+    // move, and the re-pinned goldens below are the new freeze point.
+    mix(&mut h, &[page_id.kind as u8]);
     h
 }
 
@@ -122,6 +132,48 @@ pub fn page_hash(page_id: &PageId) -> u64 {
 pub fn home_numa(page_id: &PageId, num_numas: usize) -> usize {
     assert!(num_numas > 0, "placement needs at least one pool");
     (page_hash(page_id) % num_numas as u64) as usize
+}
+
+/// The versioned placement view (memory FR-1.9; design §3): pages of a
+/// `single`-affinity database home to its bound pool; everything else is
+/// `cross` and homes by the frozen hash. Keyed by `DatabaseId` — V1 runs
+/// database = scope 1:1 (architecture D10), so this is the scope key in
+/// practice, and it is the field `PageId` carries. Versions advance
+/// monotonically per node when an affinity changes (runtime §2.5.4).
+#[derive(Debug, Clone)]
+pub struct PlacementSnapshot {
+    /// Monotonic per node; frames carry the version they were installed
+    /// under, and a hit on a stale-version frame is a miss for the caller.
+    pub version: u32,
+    /// Pool count for the `cross` hash.
+    pub num_numas: usize,
+    /// `DatabaseId → NUMA node` for every `single`-affinity database;
+    /// `cross` databases are absent (pure hash placement).
+    pub single: HashMap<DatabaseId, u32>,
+}
+
+/// The versioned lookup: `single` affinity wins, else the frozen hash.
+/// `snap.num_numas == 0` panics like [`home_numa`] (a snapshot with no
+/// pools never routes pages).
+pub fn home_numa_v(page_id: &PageId, snap: &PlacementSnapshot) -> usize {
+    assert!(snap.num_numas > 0, "placement needs at least one pool");
+    match snap.single.get(&page_id.db) {
+        Some(numa) => *numa as usize,
+        None => home_numa(page_id, snap.num_numas),
+    }
+}
+
+/// How the caller intends to use the page — reserved for the v1.5 scan
+/// ring (decision M-1). In v1 every hint behaves exactly as [`AccessHint::Normal`];
+/// the reservation pins the API shape so the ring lands without a signature
+/// change anywhere above the pool.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessHint {
+    /// Ordinary point access (the only behavior in v1).
+    Normal,
+    /// Bulk/sequential access: the v1.5 ring's admission class.
+    Scan,
 }
 
 // --- pool memory (ADR-0003 item 4: in-crate mbind frames) --------------------
@@ -151,7 +203,7 @@ unsafe impl Send for PageRam {}
 unsafe impl Sync for PageRam {}
 
 impl PageRam {
-    fn map(frames: usize) -> io::Result<Self> {
+    fn map(frames: usize, hugepage_madvise: bool) -> io::Result<Self> {
         let len = frames * PAGE_SIZE;
         let total = len + PAGE_SIZE; // slack for the alignment bump
         // SAFETY: anonymous private mapping; the only derefs are under the
@@ -170,6 +222,22 @@ impl PageRam {
             return Err(io::Error::last_os_error());
         }
         let base = ((region as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        if hugepage_madvise {
+            // FR-4.3 (decision M-6): best-effort advice — THP-always hosts
+            // already do this; a refusal is silent here and surfaces as the
+            // HugepageNotTaken event (FR-6.4) for the sysview.
+            let advised = unsafe {
+                libc::madvise(
+                    base as *mut libc::c_void,
+                    total as libc::size_t,
+                    libc::MADV_HUGEPAGE,
+                )
+            } == 0;
+            if !advised {
+                cascade_memkit::view::events()
+                    .emit(cascade_memkit::view::MemEvent::HugepageNotTaken);
+            }
+        }
         Ok(PageRam {
             raw: region,
             total,
@@ -233,33 +301,121 @@ impl Drop for PageRam {
 /// No enforcement in v1; governance (`cascade-governance`) consumes these.
 /// One mutex (not sharded) — pin/unpin critical sections are single-map
 /// entry updates; escalate to shards on measured contention, mirroring the
-/// page-table decision's escalation clause.
+/// Per-database page counters (§6.1), the registration model (memory
+/// FR-1.7, task T2.1 — replacing the v1 global mutex, review finding H2):
+/// the pin path reads a copy-on-write map through [`arc_swap::ArcSwap`]
+/// (one pointer load + a lookup, **no lock**) and every guard captures its
+/// cell at pin time, so unpin is a bare atomic on a handle — no map access
+/// at all after pin. Registration happens at scope/table open by the scope
+/// host; an unregistered database lazily registers on first sight (rare in
+/// production, ubiquitous in tests), under the registration mutex only.
 #[derive(Debug, Default)]
 pub struct PerDbAccounting {
-    pins: Mutex<HashMap<DatabaseId, u64>>,
+    /// Copy-on-write cell map; readers load lock-free, writers clone under
+    /// [`PerDbAccounting::registry_lock`].
+    cells: ArcSwap<HashMap<DatabaseId, Arc<AtomicU64>>>,
+    /// Serializes the clone-modify-swap of `cells` (registration is rare;
+    /// the pin path never takes it).
+    registry_lock: Mutex<()>,
+}
+
+/// Why `unregister` refused: the database still has live pins (task T2.1's
+/// hygiene law — closing a database with pages pinned would strand counts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnregisterRefused {
+    /// The live pin count that blocked the unregister.
+    pub live_pins: u64,
 }
 
 impl PerDbAccounting {
-    pub fn on_pin(&self, db: DatabaseId, _page: PageId) {
-        let mut pins = self.lock();
-        *pins.entry(db).or_insert(0) += 1;
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn on_unpin(&self, db: DatabaseId, _page: PageId) {
-        let mut pins = self.lock();
-        if let Some(count) = pins.get_mut(&db) {
-            *count = count.saturating_sub(1);
+    /// Registers (or returns the existing cell for) `db`. Idempotent. The
+    /// returned cell rides the engine instance / descriptor for its
+    /// lifetime; the pin path uses it with zero map access.
+    pub fn register(&self, db: DatabaseId) -> Arc<AtomicU64> {
+        if let Some(cell) = self.cells.load().get(&db) {
+            return Arc::clone(cell);
         }
+        let _reg = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check under the lock (a concurrent register may have won).
+        if let Some(cell) = self.cells.load().get(&db) {
+            return Arc::clone(cell);
+        }
+        // Clone-modify-swap, with explicit types (the ArcSwap guard derefs
+        // to the Arc, not the map — keep the two apart).
+        let current: Arc<HashMap<DatabaseId, Arc<AtomicU64>>> =
+            Arc::clone(&self.cells.load());
+        let mut next: HashMap<DatabaseId, Arc<AtomicU64>> = HashMap::clone(&current);
+        let cell = next
+            .entry(db)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        self.cells.store(Arc::new(next));
+        cell
+    }
+
+    /// Removes `db`'s cell. Refused while any pin is live — the caller's
+    /// close path must have quiesced the database first.
+    pub fn unregister(&self, db: DatabaseId) -> Result<(), UnregisterRefused> {
+        let _reg = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.cells.load();
+        let live = current.get(&db).map(|c| c.load(Ordering::Acquire)).unwrap_or(0);
+        if live != 0 {
+            return Err(UnregisterRefused { live_pins: live });
+        }
+        let mut next: HashMap<DatabaseId, Arc<AtomicU64>> = HashMap::clone(&current);
+        next.remove(&db);
+        self.cells.store(Arc::new(next));
+        Ok(())
+    }
+
+    /// The cell for `db`: registered cells return lock-free; an
+    /// unregistered database lazily registers (clone-modify-swap under the
+    /// registry mutex, once).
+    pub fn cell_for(&self, db: DatabaseId) -> Arc<AtomicU64> {
+        if let Some(cell) = self.cells.load().get(&db) {
+            return Arc::clone(cell);
+        }
+        self.register(db)
+    }
+
+    /// Hot path: one atomic add on the cell handle. No map, no lock.
+    #[inline]
+    pub fn on_pin(cell: &AtomicU64) {
+        cell.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Hot path: one atomic sub on the cell handle. Underflow is a
+    /// guard-law defect (a double unpin) — debug-asserted, and the release
+    /// build wraps (caught by tests, never hidden by a saturating sub).
+    #[inline]
+    pub fn on_unpin(cell: &AtomicU64) {
+        debug_assert_ne!(cell.load(Ordering::Relaxed), 0, "unpin underflow");
+        let _ = cell.fetch_update(Ordering::Release, Ordering::Relaxed, |p| {
+            p.checked_sub(1)
+        });
     }
 
     /// Live pins held by this pool for `db` right now.
     pub fn pinned(&self, db: DatabaseId) -> u64 {
-        self.lock().get(&db).copied().unwrap_or(0)
+        self.cells
+            .load()
+            .get(&db)
+            .map(|c| c.load(Ordering::Acquire))
+            .unwrap_or(0)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<DatabaseId, u64>> {
-        // Poison tolerance: a panicking guard must not wedge the pool.
-        self.pins.lock().unwrap_or_else(|e| e.into_inner())
+    /// Reporting snapshot (`db`, live pins) — the sysview/governor feed
+    /// (task T7.3 consumes this).
+    pub fn snapshot(&self) -> Vec<(DatabaseId, u64)> {
+        self.cells
+            .load()
+            .iter()
+            .map(|(db, c)| (*db, c.load(Ordering::Acquire)))
+            .collect()
     }
 }
 
@@ -283,6 +439,12 @@ pub struct BpmConfig {
     /// NEWER than its snapshot, which is what the page store's read floor
     /// exists to prevent. Leaders default; set `false` for followers.
     pub leader: bool,
+    /// Advises `MADV_HUGEPAGE` on the frame mapping (memory FR-4.3,
+    /// decision M-6): off by default, kept until measured.
+    pub hugepage_madvise: bool,
+    /// The per-scope undurable-page cap (memory FR-2.4; design default
+    /// 1,024 pages — the seam's write backpressure bound).
+    pub undurable_cap_pages: u64,
 }
 
 #[derive(Debug)]
@@ -301,6 +463,11 @@ pub enum BpmError {
     /// guard is alive) or claimed (a load or eviction holds it). The caller
     /// retries at its own level — the BPM never spins.
     Contended(PageId),
+    /// The page is resident-but-loading: another loader holds the slot's
+    /// claim (FR-2.3's claim-before-I/O). Distinguishable from
+    /// [`BpmError::Contended`] so the caller can retry cheaply knowing
+    /// exactly one read of this page is in flight (task T4.1).
+    Claimed(PageId),
     /// The page source refused or failed — the page is not resident.
     Storage(StoreError),
 }
@@ -364,6 +531,7 @@ impl ShardedTable {
 
     /// Publish or lose: exactly one concurrent loader inserts; the loser
     /// learns the winner's frame.
+    #[allow(dead_code)] // superseded by claim-first's slot-before-read (T4.1); kept for the T8 seam's publish tests
     fn get_or_insert(&self, page_id: PageId, idx: u32) -> u32 {
         let mut shard = self.write_lock(&page_id);
         *shard.entry(page_id).or_insert(idx)
@@ -428,6 +596,12 @@ struct Frame {
     /// here. Bounded (one memcpy), never across an await.
     inner: Mutex<FrameInner>,
     pin: AtomicU32,
+    /// The placement-snapshot version this frame was installed under
+    /// (memory FR-1.9, task T3.1). `0` = unoccupied. Read on the hit
+    /// path *without* the inner lock (written only at fill/reset, both
+    /// under the claim or the mutex), which is what makes the stale-hit
+    /// check a single relaxed load.
+    placement_version: AtomicU32,
 }
 
 impl Frame {
@@ -435,6 +609,7 @@ impl Frame {
         Frame {
             inner: Mutex::new(FrameInner::default()),
             pin: AtomicU32::new(0),
+            placement_version: AtomicU32::new(0),
         }
     }
 
@@ -552,6 +727,21 @@ pub struct Bpm {
     /// than its snapshot, which the page store's read floor exists to
     /// prevent.
     leader: bool,
+    /// The current placement-snapshot version (memory FR-1.9): bumped by
+    /// the runtime wrapper when an affinity change swaps the snapshot.
+    /// `1` at boot (T7.5's boot-static producer starts there).
+    placement_version: AtomicU32,
+    /// The per-core recycled buffer pool for guard copy-outs (task T5.1,
+    /// memory FR-3.3): the hot path's 8 KiB copies stop hitting the global
+    /// allocator. Shards keyed by the declared core; undeclared threads
+    /// fall back to the allocator path.
+    buffer_pool: Arc<BufPool<PAGE_SIZE>>,
+    /// The per-scope undurable window (memory FR-2.4, task T8.2): the
+    /// min-heap of stamped page LSNs the durable LSN has not covered, with
+    /// the seam's cap. Pushed by `write_logged` (the single stamp point);
+    /// popped by the frontier pass (tests drive it; the runtime tick is
+    /// the production driver).
+    undurable: mini_txn::UndurableTracker,
 }
 
 impl Bpm {
@@ -562,7 +752,7 @@ impl Bpm {
     /// not an afterthought.
     fn new(config: BpmConfig, accounting: PerDbAccounting, durable: Arc<dyn DurableLsn>) -> Self {
         let leader = config.leader;
-        let ram = PageRam::map(config.max_frames as usize)
+        let ram = PageRam::map(config.max_frames as usize, config.hugepage_madvise)
             .expect("pool mapping reserves (mmap failure is a boot-stopper)");
         let node_bound = match config.numa {
             Some(numa) => {
@@ -575,6 +765,11 @@ impl Bpm {
                             ("numa", numa.to_string().as_str()),
                             ("policy", "first-touch (kernel has no such NUMA node)"),
                         ],
+                    );
+                    // FR-6.4's degraded-mode surfacing (task T7.3): the
+                    // sysview's events ring carries it beyond the log.
+                    cascade_memkit::view::events().emit(
+                        cascade_memkit::view::MemEvent::DegradedAffinity { numa },
                     );
                 }
                 bound
@@ -594,7 +789,62 @@ impl Bpm {
             node_bound,
             self_ref: OnceLock::new(),
             leader,
+            placement_version: AtomicU32::new(1),
+            buffer_pool: BufPool::arced(config.cores_on_numa.max(1) as u32),
+            undurable: mini_txn::UndurableTracker::new(config.undurable_cap_pages),
         }
+    }
+
+    /// The scope's durable LSN right now (the frontier pass's target; the
+    /// pool's injected view is the seam's wait-side source too).
+    pub fn durable_lsn_now(&self, scope: ScopeId) -> Lsn {
+        self.durable.durable_lsn(scope)
+    }
+
+    /// The seam's wait bound, in group-commit budgets (×2 ms per budget —
+    /// 10 budgets ≈ 20 ms with the commit-latency design number).
+    pub fn undurable_wait_group_commits(&self) -> u64 {
+        10
+    }
+
+    /// The scope's undurable-window gauge (FR-6.1's feed; tests assert it).
+    pub fn undurable_gauge(&self, scope: ScopeId) -> u64 {
+        self.undurable.gauge(scope)
+    }
+
+    /// Runs the undurable frontier pass over every tracked scope (the
+    /// injected entry point — tests call it directly; the runtime's shared
+    /// tick is the production driver, review TL-M2).
+    pub fn run_frontier_pass(&self) {
+        for scope in self.undurable.scopes() {
+            let durable = self.durable.durable_lsn(scope).0;
+            self.undurable.pop_covered(scope, durable);
+        }
+    }
+
+    /// The guard-buffer pool (diagnostics: recycle/miss gauges are T7.3's
+    /// feed).
+    pub fn buffer_pool(&self) -> &Arc<BufPool<PAGE_SIZE>> {
+        &self.buffer_pool
+    }
+
+    /// The current placement-snapshot version this pool stamps installs
+    /// with (memory FR-1.9). Monotonic: the runtime wrapper bumps it when
+    /// an affinity change swaps the snapshot.
+    pub fn placement_version(&self) -> u32 {
+        self.placement_version.load(Ordering::Acquire)
+    }
+
+    /// Advances the placement version (monotonic — a regression trips a
+    /// debug assertion, since it would re-validate stale frames wrongly).
+    /// The runtime wrapper calls this when it swaps in a new
+    /// [`PlacementSnapshot`].
+    pub fn set_placement_version(&self, version: u32) {
+        let prev = self.placement_version.swap(version, Ordering::AcqRel);
+        debug_assert!(
+            version > prev,
+            "placement versions move forward only (got {version}, had {prev})"
+        );
     }
 
     /// The canonical constructor: build inside `Arc::new` and wire the
@@ -638,16 +888,30 @@ impl Bpm {
     }
 
     /// FR-23: hit → pin; miss → read through the caller's own page source
-    /// at the scope's durable LSN (§4.5) → insert (exactly once,
-    /// cross-core) → pin. The returned guard owns an 8 KiB snapshot —
-    /// `'static`, ownable across awaits and threads — and unpins on drop,
-    /// including through a panic.
+    /// at the scope's durable LSN (§4.5) → pin. The returned guard owns an
+    /// 8 KiB snapshot — `'static`, ownable across awaits and threads — and
+    /// unpins on drop, including through a panic.
     pub async fn page<S: PageSource>(
         &self,
         source: &S,
         ctx: &OpCtx<'_>,
         scope: ScopeId,
         page_id: PageId,
+    ) -> Result<PageGuard, BpmError> {
+        self.page_with_hint(source, ctx, scope, page_id, AccessHint::Normal)
+            .await
+    }
+
+    /// [`page`](Bpm::page) with an [`AccessHint`] — T4.2's API reservation
+    /// (decision M-1). v1: every hint behaves exactly as `Normal`; the
+    /// v1.5 scan ring keys off `Scan` without another signature change.
+    pub async fn page_with_hint<S: PageSource>(
+        &self,
+        source: &S,
+        ctx: &OpCtx<'_>,
+        scope: ScopeId,
+        page_id: PageId,
+        _hint: AccessHint,
     ) -> Result<PageGuard, BpmError> {
         // Hit: pinned under the shard read lock, which is what excludes a
         // concurrent eviction's unmap (it needs the write lock) between
@@ -657,10 +921,40 @@ impl Bpm {
             return hit;
         }
 
-        // Miss: the read runs with no locks held (siblings and sibling
-        // reactors proceed freely), at the durable LSN — the leader's read
-        // point (§4.5, §12.5). `TooOld` here means only that the durable
-        // LSN (and a page store fold over it) moved while the call ran: a
+        // Claim-first miss (memory FR-2.3, task T4.1): own a frame and
+        // make the slot visible BEFORE the read, so at most one read of
+        // the page runs and concurrent lookups observe `Claimed`. The
+        // slot is ours alone from here to publish; a failed, panicked, or
+        // cancelled read removes it and releases the frame through
+        // `LoadGuard`'s Drop (FR-1.12: a failed load installs nothing,
+        // and no claim survives the failure).
+        let idx = self.acquire_frame()?;
+        let frame = &self.frames[idx as usize];
+        {
+            let mut shard = self.table.write_lock(&page_id);
+            if shard.contains_key(&page_id) {
+                // Another loader published (or claimed) between our hit
+                // check and now.
+                drop(shard);
+                self.abandon_frame(idx);
+                return match self.shared_hit(page_id) {
+                    Some(hit) => hit,
+                    None => Err(BpmError::Contended(page_id)),
+                };
+            }
+            shard.insert(page_id, idx);
+        }
+        let mut load = LoadGuard {
+            bpm: self,
+            idx,
+            page_id,
+            published: false,
+        };
+
+        // The read runs with no locks held (siblings and sibling reactors
+        // proceed freely), at the durable LSN — the leader's read point
+        // (§4.5, §12.5). `TooOld` here means only that the durable LSN
+        // (and a page store fold over it) moved while the call ran: a
         // leader's pool never evicts a page whose changes are not durable
         // (§12.5), so the CURRENT durable LSN is always a legal read point
         // for it — re-read it and ask once more. The second answer is
@@ -696,27 +990,14 @@ impl Bpm {
             Err(e) => return Err(e.into()),
         };
 
-        // Re-check: another reactor may have loaded the same page while we
-        // read. Pages are inserted exactly once per pool.
-        if let Some(hit) = self.shared_hit(page_id) {
-            return hit;
-        }
-
-        let idx = self.acquire_frame()?;
-        let frame = &self.frames[idx as usize];
-        debug_assert_eq!(
-            frame.pin_word(),
-            PIN_CLAIM,
-            "acquire_frame hands out claimed, table-absent frames only"
-        );
-
-        // Fill under the claim: the frame is table-absent (unobservable to
-        // hits and victim scans) until the publish below. The frame
-        // remembers the IMAGE's page LSN (S17), not the read point — that
-        // is what the eviction rule compares against durability. Promise 1
-        // (§4.5) says the image's stamp is at or below the read point; a
-        // source that breaks it would poison the eviction rule, so the
-        // boundary is asserted at the only place it enters.
+        // Fill under the claim: the slot is ours (nobody else can publish
+        // over it), the frame CLAIMed (unobservable to pins and victim
+        // scans) until the conversion below. The frame remembers the
+        // IMAGE's page LSN (S17), not the read point — that is what the
+        // eviction rule compares against durability. Promise 1 (§4.5) says
+        // the image's stamp is at or below the read point; a source that
+        // breaks it would poison the eviction rule, so the boundary is
+        // asserted at the only place it enters.
         debug_assert!(
             image.page_lsn <= at_lsn,
             "the page source returned an image stamped above the read point (§4.5 promise 1)"
@@ -729,28 +1010,27 @@ impl Bpm {
             inner.page_lsn = (image.page_lsn.0 != 0).then_some(image.page_lsn);
             self.copy_into_frame(idx, &image.buf);
         }
-        let winner = self.table.get_or_insert(page_id, idx);
-        if winner != idx {
-            // Another loader won the publish race; its frame is resident
-            // (still claimed until its conversion — a pin here may refuse,
-            // which is the protocol's fail-fast, not a torn read).
-            self.abandon_frame(idx);
-            return match self.shared_hit(page_id) {
-                Some(hit) => hit,
-                None => Err(BpmError::Contended(page_id)),
-            };
-        }
+        frame
+            .placement_version
+            .store(self.placement_version.load(Ordering::Acquire), Ordering::Release);
+        load.published = true;
         // Convert our claim into our shared pin atomically: a reader that
-        // beat us to the table entry saw CLAIM and refused — it can never
-        // pin between publish and this swap, so the swap cannot clobber a
+        // saw the slot observed CLAIM and refused — it can never pin
+        // between publish and this swap, so the swap cannot clobber a
         // concurrent pin.
+        let cell = self.accounting.cell_for(page_id.db);
         frame.pin.swap(1, Ordering::AcqRel);
-        self.accounting.on_pin(page_id.db, page_id);
+        PerDbAccounting::on_pin(&cell);
+        // The copy-out takes the same pooled/aligned route as the hit path
+        // (T5.1): one snapshot call, taken under our own EXCL... (shared
+        // here — the claim→shared conversion above excludes mutators).
+        let snapshot = self.snapshot_frame(idx);
         Ok(PageGuard {
             bpm: self.clone_arc(),
             idx,
             page_id,
-            snapshot: image.buf,
+            cell,
+            snapshot,
         })
     }
 
@@ -772,8 +1052,29 @@ impl Bpm {
             return hit;
         }
 
-        // Miss: load, then re-check (another loader may have published
-        // while we read) before occupying a frame of our own.
+        // Claim-first miss: the same slot-before-read discipline as
+        // [`Bpm::page_with_hint`], with the same `LoadGuard` cleanup law.
+        let idx = self.acquire_frame()?;
+        let frame = &self.frames[idx as usize];
+        {
+            let mut shard = self.table.write_lock(&page_id);
+            if shard.contains_key(&page_id) {
+                drop(shard);
+                self.abandon_frame(idx);
+                return match self.exclusive_hit(page_id) {
+                    Some(hit) => hit,
+                    None => Err(BpmError::Contended(page_id)),
+                };
+            }
+            shard.insert(page_id, idx);
+        }
+        let mut load = LoadGuard {
+            bpm: self,
+            idx,
+            page_id,
+            published: false,
+        };
+
         // Same read-point law as `page`: `TooOld` means the durable LSN
         // moved during the call — re-read it and ask once more.
         let mut at_lsn = self.durable.durable_lsn(scope);
@@ -806,14 +1107,9 @@ impl Bpm {
             }
             Err(e) => return Err(e.into()),
         };
-        if let Some(hit) = self.exclusive_hit(page_id) {
-            return hit;
-        }
 
-        let idx = self.acquire_frame()?;
-        let frame = &self.frames[idx as usize];
         // Fill under the claim — same discipline as `page`, same promise-1
-        // assertion at the boundary.
+        // assertion at the boundary, same placement stamp.
         debug_assert!(
             image.page_lsn <= at_lsn,
             "the page source returned an image stamped above the read point (§4.5 promise 1)"
@@ -826,21 +1122,21 @@ impl Bpm {
             inner.page_lsn = (image.page_lsn.0 != 0).then_some(image.page_lsn);
             self.copy_into_frame(idx, &image.buf);
         }
-        let winner = self.table.get_or_insert(page_id, idx);
-        if winner != idx {
-            self.abandon_frame(idx);
-            return match self.exclusive_hit(page_id) {
-                Some(hit) => hit,
-                None => Err(BpmError::Contended(page_id)),
-            };
-        }
+        frame
+            .placement_version
+            .store(self.placement_version.load(Ordering::Acquire), Ordering::Release);
+        load.published = true;
+        let cell = self.accounting.cell_for(page_id.db);
         frame.pin.swap(PIN_EXCL | 1, Ordering::AcqRel);
-        self.accounting.on_pin(page_id.db, page_id);
+        PerDbAccounting::on_pin(&cell);
+        // Copy-out under our own EXCL pin (T5.1's pooled route).
+        let snapshot = self.snapshot_frame(idx);
         Ok(PageGuardMut {
             bpm: self.clone_arc(),
             idx,
             page_id,
-            snapshot: image.buf,
+            cell,
+            snapshot,
         })
     }
 
@@ -879,8 +1175,18 @@ impl Bpm {
                 return Ok(idx);
             }
         }
+        // FR-5.2/FR-6.4: PoolFull past the seam cap is a defect signal —
+        // emit it for the events ring (the seam's cap lands with T8; until
+        // then every PoolFull is honest pressure).
+        let max_frames = self.config.max_frames;
+        let scope_note = "mixed".to_string();
+        let _ = &scope_note;
+        cascade_memkit::view::events().emit(cascade_memkit::view::MemEvent::PoolFull {
+            scope: scope_note,
+            max_frames,
+        });
         Err(BpmError::PoolFull {
-            max_frames: self.config.max_frames,
+            max_frames,
         })
     }
 
@@ -972,6 +1278,13 @@ impl Bpm {
                 // Cheap peek: skip clean frames — the durable rung only
                 // takes dirty ones (clean ones went to the rung above).
                 let inner = frame.lock();
+                #[cfg(test)]
+                eprintln!(
+                    "DURABLE-SCAN: frame {idx} page={:?} dirty={} stamp={:?}",
+                    inner.page_id.map(|p| (p.db, p.page_no)),
+                    inner.dirty,
+                    inner.page_lsn
+                );
                 if inner.page_id.is_none() || !inner.dirty {
                     continue;
                 }
@@ -990,6 +1303,15 @@ impl Bpm {
                         p
                     }
                     _ => {
+                        #[cfg(test)]
+                        eprintln!(
+                            "DURABLE-REFUSED: frame {idx} stamp={:?} durable={} evictable={} dirty={} scope={:?}",
+                            inner.page_lsn,
+                            inner.scope.map(|s| self.durable.durable_lsn(s).0).unwrap_or(0),
+                            self.evictable(inner.scope, inner.dirty, inner.page_lsn),
+                            inner.dirty,
+                            inner.scope
+                        );
                         frame.release_claim();
                         continue;
                     }
@@ -1011,6 +1333,9 @@ impl Bpm {
             inner.dirty = false;
             inner.page_lsn = None;
         }
+        self.frames[idx as usize]
+            .placement_version
+            .store(0, Ordering::Release);
         self.frames[idx as usize].release_claim();
         self.free
             .lock()
@@ -1018,7 +1343,8 @@ impl Bpm {
             .push(idx);
     }
 
-    /// Releases a loader's claim without publishing (publish-race loser).
+    /// Releases a loader's claim without publishing (publish-race loser,
+    /// or the `LoadGuard`'s failed/cancelled load — FR-1.12).
     fn abandon_frame(&self, idx: u32) {
         let frame = &self.frames[idx as usize];
         {
@@ -1028,6 +1354,7 @@ impl Bpm {
             inner.dirty = false;
             inner.page_lsn = None;
         }
+        frame.placement_version.store(0, Ordering::Release);
         frame.release_claim();
         self.free
             .lock()
@@ -1068,46 +1395,90 @@ impl Bpm {
 
     /// Hit path for readers: pin under the shard read lock (which blocks
     /// a concurrent unmap), snapshot, release the lock. `None` = not
-    /// resident (the caller proceeds to its miss path).
+    /// resident (the caller proceeds to its miss path). A frame installed
+    /// under an older placement version is a **miss for this caller**
+    /// (memory FR-1.9): it is never served, and it is reclaimed inline
+    /// only when provably droppable — otherwise `Contended`, and the frame
+    /// ages out through the ladder or a later retry (review V1-M3: never
+    /// dropped while pinned, never dropped while the log may not cover it).
     fn shared_hit(&self, page_id: PageId) -> Option<Result<PageGuard, BpmError>> {
         let shard = self.table.read_lock(&page_id);
         let idx = *shard.get(&page_id)?;
         let frame = &self.frames[idx as usize];
+        if self.stale_home(frame) {
+            // Note the harmless race: between the lock drop and `evict_page`,
+            // another loader may reinstall the page fresh — evicting *that*
+            // frame is wasteful, never wrong (the refetch returns the same
+            // image; §12.5 still guards what may drop).
+            drop(shard);
+            return match self.evict_page(page_id) {
+                Ok(true) => None, // reclaimed, or raced away: take the full miss path
+                _ => Some(Err(BpmError::Contended(page_id))),
+            };
+        }
         if let Err(refusal) = frame.try_shared_pin() {
             return Some(Err(match refusal {
-                PinRefusal::Busy => BpmError::Contended(page_id),
+                PinRefusal::Busy => match frame.pin_word() & PIN_CLAIM {
+                    PIN_CLAIM => BpmError::Claimed(page_id),
+                    _ => BpmError::Contended(page_id),
+                },
                 PinRefusal::Overflow => BpmError::PinOverflow(page_id),
             }));
         }
+        let cell = self.accounting.cell_for(page_id.db);
         let snapshot = self.snapshot_frame(idx);
-        self.accounting.on_pin(page_id.db, page_id);
+        PerDbAccounting::on_pin(&cell);
         drop(shard);
         Some(Ok(PageGuard {
             bpm: self.clone_arc(),
             idx,
             page_id,
+            cell,
             snapshot,
         }))
     }
 
     /// Hit path for writers: the exclusive CAS under the shard read lock,
-    /// same unmap-exclusion argument as [`Bpm::shared_hit`].
+    /// same unmap-exclusion argument — and the same stale-home law — as
+    /// [`Bpm::shared_hit`].
     fn exclusive_hit(&self, page_id: PageId) -> Option<Result<PageGuardMut, BpmError>> {
         let shard = self.table.read_lock(&page_id);
         let idx = *shard.get(&page_id)?;
         let frame = &self.frames[idx as usize];
-        if !frame.try_exclusive_pin() {
-            return Some(Err(BpmError::Contended(page_id)));
+        if self.stale_home(frame) {
+            // Same reclaim law — and same harmless fresh-reinstall race —
+            // as `shared_hit`'s stale branch.
+            drop(shard);
+            return match self.evict_page(page_id) {
+                Ok(true) => None,
+                _ => Some(Err(BpmError::Contended(page_id))),
+            };
         }
+        if !frame.try_exclusive_pin() {
+            return Some(Err(match frame.pin_word() & PIN_CLAIM {
+                PIN_CLAIM => BpmError::Claimed(page_id),
+                _ => BpmError::Contended(page_id),
+            }));
+        }
+        let cell = self.accounting.cell_for(page_id.db);
         let snapshot = self.snapshot_frame(idx);
-        self.accounting.on_pin(page_id.db, page_id);
+        PerDbAccounting::on_pin(&cell);
         drop(shard);
         Some(Ok(PageGuardMut {
             bpm: self.clone_arc(),
             idx,
             page_id,
+            cell,
             snapshot,
         }))
+    }
+
+    /// Whether `frame` was installed under an older placement version than
+    /// the pool's current one. `0` = unoccupied cargo (never stale).
+    fn stale_home(&self, frame: &Frame) -> bool {
+        let current = self.placement_version.load(Ordering::Acquire);
+        let installed = frame.placement_version.load(Ordering::Acquire);
+        installed != 0 && installed != current
     }
 
     // --- helpers -----------------------------------------------------------------
@@ -1119,14 +1490,34 @@ impl Bpm {
     /// (every byte mutation happens under EXCL or CLAIM; a successful
     /// shared/exclusive/claim pin and the mutators' word transitions are
     /// mutually exclusive single-word RMWs).
-    fn snapshot_frame(&self, idx: u32) -> AlignedBuf {
-        let mut buf = AlignedBuf::zeroed(PAGE_SIZE);
-        // SAFETY: see above — idx is in range and mutators are excluded.
-        unsafe {
-            let src = std::slice::from_raw_parts(self.ram.frame_ptr(idx), PAGE_SIZE);
-            buf.as_mut_slice().copy_from_slice(src);
+    fn snapshot_frame(&self, idx: u32) -> FrameSnapshot {
+        // T5.1: the copy-out takes a recycled per-core buffer when this
+        // thread has declared its core (production reactors); undeclared
+        // threads (tests, non-reactor helpers) keep the allocator path.
+        match current_core() {
+            Some(core) => {
+                let mut buf = self
+                    .buffer_pool
+                    .acquire(core)
+                    .expect("the pool is arced by construction");
+                // SAFETY: as the AlignedBuf arm — idx in range, mutators
+                // excluded by the pin.
+                unsafe {
+                    let src = std::slice::from_raw_parts(self.ram.frame_ptr(idx), PAGE_SIZE);
+                    buf.as_mut_slice().copy_from_slice(src);
+                }
+                FrameSnapshot::Pooled(buf)
+            }
+            None => {
+                let mut buf = AlignedBuf::zeroed(PAGE_SIZE);
+                // SAFETY: as above.
+                unsafe {
+                    let src = std::slice::from_raw_parts(self.ram.frame_ptr(idx), PAGE_SIZE);
+                    buf.as_mut_slice().copy_from_slice(src);
+                }
+                FrameSnapshot::Aligned(buf)
+            }
         }
-        buf
     }
 
     /// SAFETY (callers): as [`Bpm::snapshot_frame`], and the caller holds
@@ -1174,19 +1565,77 @@ impl Bpm {
     }
 }
 
+// --- load guard ---------------------------------------------------------------------
+
+/// The claim-first loader's safety net (task T4.1, FR-1.12): the table slot
+/// and the claimed frame are ours alone between the intent insert and the
+/// publish, and this guard's Drop removes both on *any* exit that isn't a
+/// successful publish — a source error (`?`), a panic mid-read (drop runs
+/// during unwind), or a cancelled future (drop runs on poll cancellation).
+/// A failed load therefore installs nothing, and no claim survives it.
+struct LoadGuard<'a> {
+    bpm: &'a Bpm,
+    idx: u32,
+    page_id: PageId,
+    published: bool,
+}
+
+impl Drop for LoadGuard<'_> {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        // The slot is ours alone (only the publishing loader removes it),
+        // so this remove cannot race another cleaner.
+        self.bpm.table.remove(&self.page_id, self.idx);
+        self.bpm.abandon_frame(self.idx);
+    }
+}
+
 // --- guards ---------------------------------------------------------------------------
 
 /// RAII shared pin on one resident page (FR-23, invariant 5): released on
 /// drop, including through a panic. Owns a copy-out snapshot taken at pin
 /// time — reads see a coherent image regardless of concurrent writers, and
 /// the guard borrows nothing from the pool (ownable across awaits and
-/// threads).
+/// threads). Carries its accounting cell (task T2.1): unpin is a bare
+/// atomic on this handle, with no map access.
+/// The guard's copy-out: from the per-core buffer pool when the thread has
+/// declared its core (task T5.1 — the recycle path), else from the global
+/// allocator (undeclared-core fallback: tests and non-reactor threads).
+/// Both deref to the same `PAGE_SIZE` bytes.
+enum FrameSnapshot {
+    Pooled(PooledBuf<PAGE_SIZE>),
+    Aligned(AlignedBuf),
+}
+
+impl std::ops::Deref for FrameSnapshot {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            FrameSnapshot::Pooled(b) => b.as_slice(),
+            FrameSnapshot::Aligned(b) => b.as_slice(),
+        }
+    }
+}
+
+impl FrameSnapshot {
+    /// Overwrites the copy-out with `src` (the write paths' refresh).
+    fn copy_from(&mut self, src: &[u8]) {
+        match self {
+            FrameSnapshot::Pooled(b) => b.as_mut_slice().copy_from_slice(src),
+            FrameSnapshot::Aligned(b) => b.as_mut_slice().copy_from_slice(src),
+        }
+    }
+}
+
 #[must_use = "the pin lasts exactly as long as the guard is alive — bind it"]
 pub struct PageGuard {
     bpm: Arc<Bpm>,
     idx: u32,
     page_id: PageId,
-    snapshot: AlignedBuf,
+    cell: Arc<AtomicU64>,
+    snapshot: FrameSnapshot,
 }
 
 impl PageGuard {
@@ -1200,14 +1649,14 @@ impl std::ops::Deref for PageGuard {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        self.snapshot.as_slice()
+        self.snapshot.deref()
     }
 }
 
 impl Drop for PageGuard {
     fn drop(&mut self) {
         self.bpm.frames[self.idx as usize].release_shared();
-        self.bpm.accounting.on_unpin(self.page_id.db, self.page_id);
+        PerDbAccounting::on_unpin(&self.cell);
     }
 }
 
@@ -1220,7 +1669,8 @@ pub struct PageGuardMut {
     bpm: Arc<Bpm>,
     idx: u32,
     page_id: PageId,
-    snapshot: AlignedBuf,
+    cell: Arc<AtomicU64>,
+    snapshot: FrameSnapshot,
 }
 
 impl PageGuardMut {
@@ -1254,7 +1704,12 @@ impl PageGuardMut {
                 std::slice::from_raw_parts_mut(self.bpm.ram.frame_ptr(self.idx), PAGE_SIZE);
             f(bytes)
         };
-        self.snapshot = self.bpm.snapshot_frame(self.idx);
+        // SAFETY: as the mutation above — the EXCL pin still excludes every
+        // other mutator and snapshot.
+        let src = unsafe {
+            std::slice::from_raw_parts(self.bpm.ram.frame_ptr(self.idx), PAGE_SIZE)
+        };
+        self.snapshot.copy_from(src);
         result
     }
 
@@ -1290,13 +1745,26 @@ impl PageGuardMut {
         } else if wal_end > inner.page_lsn.unwrap_or(Lsn(0)) {
             inner.page_lsn = Some(wal_end);
         }
+        // The single stamp point (memory FR-2.4, task T8.2): every stamp
+        // enters the scope's undurable window; the frontier pass pops it
+        // when durability covers it. Stamps pushed by non-seam callers
+        // (the pre-seam tests) ride the same law harmlessly.
+        if let (Some(scope), Some(stamp)) = (inner.scope, inner.page_lsn) {
+            if stamp.0 != 0 {
+                self.bpm.undurable.push(scope, stamp.0);
+            }
+        }
         // SAFETY: as `write`.
         let result = unsafe {
             let bytes =
                 std::slice::from_raw_parts_mut(self.bpm.ram.frame_ptr(self.idx), PAGE_SIZE);
             f(bytes)
         };
-        self.snapshot = self.bpm.snapshot_frame(self.idx);
+        // SAFETY: as the mutation above.
+        let src = unsafe {
+            std::slice::from_raw_parts(self.bpm.ram.frame_ptr(self.idx), PAGE_SIZE)
+        };
+        self.snapshot.copy_from(src);
         result
     }
 }
@@ -1305,40 +1773,47 @@ impl std::ops::Deref for PageGuardMut {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        self.snapshot.as_slice()
+        self.snapshot.deref()
     }
 }
 
 impl Drop for PageGuardMut {
     fn drop(&mut self) {
         self.bpm.frames[self.idx as usize].release_exclusive();
-        self.bpm.accounting.on_unpin(self.page_id.db, self.page_id);
+        PerDbAccounting::on_unpin(&self.cell);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cascade_types::SegmentId;
+    use cascade_types::{PageKind, SegmentId};
 
+    // T2.1: the registration model — pin path pure atomics on a cell
+    // handle; registry updates under the COW mutex.
     #[test]
     fn accounting_tracks_live_pins_per_db() {
         let acc = PerDbAccounting::default();
         let db = DatabaseId(1);
-        let page = PageId {
-            db,
-            segment: SegmentId(0),
-            page_no: 0,
-        };
         assert_eq!(acc.pinned(db), 0);
-        acc.on_pin(db, page);
-        acc.on_pin(db, page);
+        let cell = acc.register(db);
+        let cell2 = acc.register(db);
+        assert!(Arc::ptr_eq(&cell, &cell2), "register is idempotent");
+        PerDbAccounting::on_pin(&cell);
+        PerDbAccounting::on_pin(&cell);
         assert_eq!(acc.pinned(db), 2);
-        acc.on_unpin(db, page);
+        PerDbAccounting::on_unpin(&cell);
         assert_eq!(acc.pinned(db), 1);
-        acc.on_unpin(db, page);
-        acc.on_unpin(db, page); // saturating: no wrap on stray unpin
+        PerDbAccounting::on_unpin(&cell);
         assert_eq!(acc.pinned(db), 0);
+        // Hygiene: unregister refuses live pins, succeeds quiesced.
+        PerDbAccounting::on_pin(&cell);
+        assert!(acc.unregister(db).is_err(), "live pin refuses unregister");
+        PerDbAccounting::on_unpin(&cell);
+        assert!(acc.unregister(db).is_ok());
+        assert_eq!(acc.pinned(db), 0);
+        // The snapshot names what remains (nothing, here).
+        assert!(acc.snapshot().is_empty());
     }
 
     /// The pool is Send + Sync — the whole point of T6.2. (The M1 slice
@@ -1352,25 +1827,43 @@ mod tests {
         assert_send_sync::<PerDbAccounting>();
     }
 
-    /// The placement hash: golden literals computed independently of the
-    /// crate (FNV-1a over the 12 little-endian key bytes) — the SAME
-    /// literals the runtime's pools.rs parity test pins. A refactored hash
-    /// or a changed key-field order breaks this, which is the point: a
-    /// page's pool may never move across restarts.
+    /// The placement hash: golden literals recomputed for the kind-augmented
+    /// key (T1.1 added the kind byte — pre-data, so this re-pin IS the new
+    /// freeze point; FNV-1a over the 12 LE key bytes plus the kind byte).
+    /// A refactored hash or a changed key-field order breaks this, which is
+    /// the point: a page's pool may never move across restarts.
     #[test]
     fn home_numa_matches_the_frozen_goldens() {
-        let key = |db: u32, seg: u32, no: u32| PageId {
+        let key = |db: u32, seg: u32, no: u32, kind: PageKind| PageId {
             db: DatabaseId(db),
             segment: SegmentId(seg),
             page_no: no,
+            kind,
         };
-        assert_eq!(home_numa(&key(1, 0, 0), 3), 2);
-        assert_eq!(home_numa(&key(1, 0, 1), 3), 1);
-        assert_eq!(home_numa(&key(12345, 678, 9), 3), 1);
-        // Every key field matters (I3): the triple, not a path.
-        let base = page_hash(&key(7, 1, 2));
-        assert_ne!(page_hash(&key(8, 1, 2)), base);
-        assert_ne!(page_hash(&key(7, 2, 2)), base);
-        assert_ne!(page_hash(&key(7, 1, 3)), base);
+        // Same coordinates, different kinds → different homes are possible
+        // (the kinds hash apart); Data-vs-Data placements are stable.
+        // Independently recomputed (FNV-1a over 12 LE key bytes + kind):
+        // key(1,0,0,Data) → 2; key(1,0,1,Data) → 2; key(12345,678,9,Data) → 1.
+        assert_eq!(home_numa(&key(1, 0, 0, PageKind::Data), 3), 2);
+        assert_eq!(home_numa(&key(1, 0, 1, PageKind::Data), 3), 2);
+        assert_eq!(home_numa(&key(12345, 678, 9, PageKind::Data), 3), 1);
+        // Every key field matters (I3): the quad, not a path.
+        let base = page_hash(&key(7, 1, 2, PageKind::Data));
+        assert_ne!(page_hash(&key(8, 1, 2, PageKind::Data)), base);
+        assert_ne!(page_hash(&key(7, 2, 2, PageKind::Data)), base);
+        assert_ne!(page_hash(&key(7, 1, 3, PageKind::Data)), base);
+        assert_ne!(page_hash(&key(7, 1, 2, PageKind::Undo)), base);
+        // Versioned lookup: the single-affinity map wins over the hash.
+        let snap = PlacementSnapshot {
+            version: 1,
+            num_numas: 3,
+            single: [(DatabaseId(1), 2)].into_iter().collect(),
+        };
+        assert_eq!(home_numa_v(&key(1, 0, 0, PageKind::Data), &snap), 2);
+        assert_eq!(
+            home_numa_v(&key(2, 0, 0, PageKind::Data), &snap),
+            home_numa(&key(2, 0, 0, PageKind::Data), 3),
+            "cross falls through to the hash"
+        );
     }
 }

@@ -72,7 +72,7 @@ The harness is the storage contract's fakes — `MemLogStore` + `MemPageStore` (
 ## Open Design Questions
 
 - Eviction algorithm within each NUMA pool: LRU-K vs CLOCK-sweep. Lean LRU-K for OLTP; CLOCK lower overhead. (The shipped greedy ladder is ADR-0003 item 6's deliberate minimal form; its dirty rung now drops durable-covered pages instead of writing them.)
-- In-flight load dedup: concurrent same-page misses each read the source outside all locks (by design — no I/O under locks); exactly-once applies to the table install, not the read. An in-flight-load registry would dedupe the reads; deferred until measured.
+- In-flight load dedup: **landed as claim-first (T4.1, 2026-12-13)** — the loader claims a frame and inserts the slot BEFORE its read; concurrent lookups observe `BpmError::Claimed` and retry-yield, so exactly one read runs. The V1.5 remainder is waiter ergonomics only (a parked waiter instead of a retry loop), measurement-gated.
 - The v1 latch is a pin word, not a full OLC read-write latch — the OLC latch (with version-validated RCU-style reads) lands with the btree.
-- Memory pressure when the durable LSN lags (§12.5's open question): the ladder's refusal is v1's whole answer. Backpressure into writers, or a bounded undurable-window size, needs a design of its own.
+- Memory pressure when the durable LSN lags (§12.5's open question): **answered (2026-12-19, mini_txn module)** — the seam enforces a per-scope undurable-page cap (default 1,024) with a bounded durability wait before append; `LogStalled` on timeout; the ladder's refusal stays the last resort.
 - How the columnar engine (§3.7) plugs in — same per-NUMA BPM with a separate page-kind tag, or its own pool layer.

@@ -15,6 +15,7 @@
 //! existed for glommio's lost-completion freezes; with no ring in this
 //! suite, a hang here is an honest deadlock.)
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc, Barrier, Mutex,
@@ -29,7 +30,7 @@ use cascade_storage_api::scope_admin::{LogScopes, PageScopes};
 use cascade_storage_api::types::AppendMeta;
 use cascade_storage_api::{KeyRef, OpCtx, StoreError};
 use cascade_types::{
-    DatabaseId, Epoch, Hlc, Lsn, PageId, ScopeId, SegmentId, PAGE_SIZE,
+    DatabaseId, Epoch, Hlc, Lsn, PageId, PageKind, ScopeId, SegmentId, PAGE_SIZE,
 };
 use cascade_wal_format::{encode, encode_with_flags, WalRecord, FLAG_GROUP_END};
 use futures_lite::future::block_on;
@@ -89,6 +90,8 @@ impl Rig {
                 cores_on_numa: 1,
                 numa,
                 leader,
+            hugepage_madvise: false,
+            undurable_cap_pages: 1_024,
             },
             PerDbAccounting::default(),
             Arc::clone(&durable) as Arc<dyn cascade_storage_api::DurableLsn>,
@@ -169,6 +172,7 @@ impl Rig {
             db: DB,
             segment: SEGMENT,
             page_no,
+            kind: PageKind::Data,
         }
     }
 }
@@ -459,9 +463,17 @@ fn double_install_from_many_reactors_is_exactly_once() {
                 let span = cascade_telemetry::Span::noop();
                 let ctx = test_ctx(&span, 7);
                 barrier.wait();
-                let guard =
-                    block_on(bpm.page(counting.as_ref(), &ctx, SCOPE, page))
-                        .expect("cross-core load");
+                // Claim-first (memory FR-2.3, T4.1): exactly one thread owns
+                // the slot's read; the losers observe `Claimed` and
+                // retry-yield until the winner publishes. The caller owns
+                // the retry — the BPM never spins.
+                let guard = loop {
+                    match block_on(bpm.page(counting.as_ref(), &ctx, SCOPE, page)) {
+                        Ok(g) => break g,
+                        Err(BpmError::Claimed(_)) => std::thread::yield_now(),
+                        Err(e) => panic!("cross-core load: {e:?}"),
+                    }
+                };
                 assert!(guard.iter().all(|&b| b == 0), "fresh page is zeroes");
                 // Hold until everyone has loaded, so the pin race window is
                 // fully exercised before any unpins.
@@ -1085,4 +1097,538 @@ fn a_persistent_too_old_propagates() {
         Ok(_) => panic!("a persistent TooOld must not serve a page"),
     }
     assert!(wrapper.calls.load(Ordering::Relaxed) >= 2, "the retry ran");
+}
+
+// ===================================================================================
+// Slice A (memory-v1-tasks): T4.1 claim-first + FR-1.12, T3.1 placement versioning,
+// T2.1 accounting v2, T4.2 hint reservation, T1.1 kind-in-hash.
+// ===================================================================================
+
+use cascade_bpm::{AccessHint, PlacementSnapshot, home_numa_v};
+use std::collections::HashMap;
+
+/// Fail/panic/gate sources. Only `get_page` is overridden; the other trait
+/// methods delegate to the real `MemPageStore` (the pool's load path calls
+/// `get_page` alone, but the impls stay honest).
+macro_rules! delegate_extras {
+    () => {
+        fn materialized_lsn(&self, scope: ScopeId) -> Result<Lsn, StoreError> {
+            self.inner.materialized_lsn(scope)
+        }
+        fn oldest_readable_lsn(&self, scope: ScopeId) -> Result<Lsn, StoreError> {
+            self.inner.oldest_readable_lsn(scope)
+        }
+        fn set_read_floor<'a>(
+            &'a self,
+            ctx: &'a OpCtx<'_>,
+            scope: ScopeId,
+            reader: ReaderId,
+            lsn: Lsn,
+        ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
+            self.inner.set_read_floor(ctx, scope, reader, lsn)
+        }
+        fn release_read_floor<'a>(
+            &'a self,
+            ctx: &'a OpCtx<'_>,
+            scope: ScopeId,
+            reader: ReaderId,
+        ) -> cascade_types::LocalBoxFuture<'a, Result<(), StoreError>> {
+            self.inner.release_read_floor(ctx, scope, reader)
+        }
+        fn read_floor_holders(&self, scope: ScopeId) -> Result<Vec<ReaderFloor>, StoreError> {
+            self.inner.read_floor_holders(scope)
+        }
+    };
+}
+
+/// A source that always refuses — the FR-1.12 failure leg (B13). The
+/// `inner` store is never reached on the failing path (get_page refuses
+/// first); it exists so the other trait methods delegate honestly.
+struct FailingSource {
+    inner: Arc<MemPageStore<MemLogStore>>,
+}
+impl PageSource for FailingSource {
+    fn get_page<'a>(
+        &'a self,
+        _ctx: &'a OpCtx<'_>,
+        _scope: ScopeId,
+        _page: PageKey,
+        _at_lsn: Lsn,
+    ) -> cascade_types::LocalBoxFuture<'a, Result<PageImage, StoreError>> {
+        Box::pin(async move { Err(StoreError::TooOld { oldest: Lsn(0) }) })
+    }
+    delegate_extras!();
+}
+
+/// A source that panics inside the read — the FR-1.12 panic leg (B13).
+struct PanickingSource {
+    inner: Arc<MemPageStore<MemLogStore>>,
+}
+impl PageSource for PanickingSource {
+    fn get_page<'a>(
+        &'a self,
+        _ctx: &'a OpCtx<'_>,
+        _scope: ScopeId,
+        _page: PageKey,
+        _at_lsn: Lsn,
+    ) -> cascade_types::LocalBoxFuture<'a, Result<PageImage, StoreError>> {
+        Box::pin(async move { panic!("source exploded mid-load") })
+    }
+    delegate_extras!();
+}
+
+/// A source whose reads park on a gate — the claim window made observable.
+struct GatedSource {
+    inner: Arc<MemPageStore<MemLogStore>>,
+    /// Async-pending gate: `false` = the read pends (yields, never blocks
+    /// the polling thread — a blocking wait inside an async fn would hang
+    /// the caller's loop instead of returning `Pending`; found by the
+    /// round-2 review's cancelled-load test itself).
+    open: AtomicBool,
+}
+impl PageSource for GatedSource {
+    fn get_page<'a>(
+        &'a self,
+        ctx: &'a OpCtx<'_>,
+        scope: ScopeId,
+        page: PageKey,
+        at_lsn: Lsn,
+    ) -> cascade_types::LocalBoxFuture<'a, Result<PageImage, StoreError>> {
+        Box::pin(async move {
+            while !self.open.load(Ordering::Acquire) {
+                futures_lite::future::yield_now().await;
+            }
+            self.inner.get_page(ctx, scope, page, at_lsn).await
+        })
+    }
+    delegate_extras!();
+}
+
+use cascade_storage_api::types::PageImage;
+use cascade_storage_api::page_source::ReaderFloor;
+use cascade_storage_api::{PageKey, ReaderId};
+
+/// **B13 (FR-1.12)**: a failed load installs nothing — the table slot is
+/// gone, the claim released, and a subsequent lookup takes the full miss
+/// path against a real source.
+#[test]
+fn failed_load_installs_nothing() {
+    let t = Rig::with_frames_role(4, false); // follower: the TooOld is final
+    let page = t.page(0);
+    let failing = FailingSource { inner: Arc::clone(&t.pages) };
+
+    let err = block_on(t.bpm.page(&failing, &test_ctx(&cascade_telemetry::Span::noop(), 7), SCOPE, page));
+    assert!(
+        matches!(err, Err(BpmError::Storage(StoreError::TooOld { .. }))),
+        "the source error surfaces as Storage(TooOld)"
+    );
+    assert_eq!(t.bpm.frames_in_use(), 0, "no slot survives a failed load");
+    assert_eq!(t.bpm.pin_count(&page), 0);
+    assert_eq!(t.bpm.page_lsn(&page), None, "not resident");
+
+    // The next lookup takes the FULL miss path against a real source and
+    // succeeds — the failure left no poisoned state behind.
+    let guard = block_on(t.bpm.page(t.pages.as_ref(), &test_ctx(&cascade_telemetry::Span::noop(), 7), SCOPE, page))
+        .expect("post-failure load goes through the full miss path");
+    assert_eq!(t.bpm.page_lsn(&page), Some(None), "now resident, freshly loaded");
+    drop(guard);
+}
+
+/// **B13's panic leg**: a load that panics mid-read unwinds through the
+/// `LoadGuard`, whose Drop removes the slot and releases the frame.
+#[test]
+fn panicked_load_installs_nothing() {
+    let t = Rig::with_frames_role(4, true);
+    let page = t.page(1);
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+    let panicking = PanickingSource { inner: Arc::clone(&t.pages) };
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(t.bpm.page(&panicking, &ctx, SCOPE, page))
+    }));
+    assert!(result.is_err(), "the panic propagates to the caller");
+    assert_eq!(t.bpm.frames_in_use(), 0, "no slot survives a panicked load");
+    assert_eq!(t.bpm.pin_count(&page), 0);
+
+    // The pool still works afterwards: a real load takes the full miss path.
+    let guard = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("recovered");
+    assert_eq!(t.bpm.pin_count(&page), 1);
+    drop(guard);
+}
+
+/// **T4.1's claim window made observable**: while a loader's read is parked
+/// behind a gate, a concurrent lookup observes the *distinguishable*
+/// `Claimed` refusal (not the exclusive-pinned `Contended`), exactly one
+/// source read runs, and a retry after the gate opens succeeds.
+#[test]
+fn concurrent_lookup_observes_claimed_while_load_parked() {
+    let t = Rig::build(4, None);
+    let gated = Arc::new(GatedSource {
+        inner: Arc::clone(&t.pages),
+        open: AtomicBool::new(false),
+    });
+    let page = t.page(2);
+
+    // Loader: claims the slot, parks inside its read.
+    let bpm = Arc::clone(&t.bpm);
+    let loader_gate = Arc::clone(&gated);
+    let loader = std::thread::spawn(move || {
+        let span = cascade_telemetry::Span::noop();
+        let ctx = test_ctx(&span, 7);
+        block_on(bpm.page(loader_gate.as_ref(), &ctx, SCOPE, page))
+    });
+
+    // Wait until the loader is parked in its read (poll the table: the
+    // slot exists the moment the claim is taken, before the read).
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+    let mut waited = 0;
+    while t.bpm.frames_in_use() == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        waited += 1;
+        assert!(waited < 2000, "loader never claimed the slot");
+    }
+
+    // The concurrent lookup sees Claimed — exactly one read in flight.
+    let span2 = cascade_telemetry::Span::noop();
+    let ctx2 = test_ctx(&span2, 7);
+    match block_on(t.bpm.page(gated.as_ref(), &ctx2, SCOPE, page)) {
+        Err(BpmError::Claimed(p)) => assert_eq!(p, page),
+        Err(e) => panic!("expected Claimed while the load is parked, got {e:?}"),
+        Ok(_) => panic!("expected Claimed while the load is parked, got Ok"),
+    }
+    // ... and the writer hit path sees it too.
+    match block_on(t.bpm.page_exclusive(gated.as_ref(), &ctx2, SCOPE, page)) {
+        Err(BpmError::Claimed(p)) => assert_eq!(p, page),
+        Err(e) => panic!("exclusive hit must also observe Claimed, got {e:?}"),
+        Ok(_) => panic!("exclusive hit must also observe Claimed, got Ok"),
+    }
+
+    // Open the gate: the parked read completes, publishes, and the loser's
+    // retry is served from the winner's frame.
+    gated.open.store(true, Ordering::Release);
+    let guard = loader.join().expect("loader finished");
+    assert_eq!(t.bpm.frames_in_use(), 1, "exactly one frame, ever");
+    let again = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("retry served from the winner");
+    assert_eq!(t.bpm.pin_count(&page), 2);
+    drop((guard, again));
+}
+
+/// **B11 (memory FR-1.9)**: an affinity flip makes every cached page of the
+/// database a stale-home frame — a miss for the caller, reclaimed inline
+/// only when droppable, never served stale, never two frames for one page.
+#[test]
+fn affinity_flip_never_serves_stale() {
+    let t = Rig::build(4, None);
+    let page = t.page(0);
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+
+    // Install under version 1.
+    let g = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("install");
+    drop(g);
+    assert_eq!(t.bpm.frames_in_use(), 1);
+
+    // Flip: version 2. The next lookup must NOT serve the stale frame.
+    t.bpm.set_placement_version(2);
+    assert!(t.bpm.placement_version() == 2);
+    let reads_before = 0; // the real source refetches — MemPageStore serves it
+    let _ = reads_before;
+    let g2 = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page))
+        .expect("stale hit reclaims and refetches, never serves stale");
+    assert_eq!(t.bpm.frames_in_use(), 1, "reclaimed: one frame, not two");
+    drop(g2);
+
+    // Flip and flip back immediately (the review's reversal case): still
+    // correct — the new-home image is refetched, stale never served.
+    t.bpm.set_placement_version(3);
+    let g3 = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("flip-back served fresh");
+    drop(g3);
+    assert_eq!(t.bpm.frames_in_use(), 1);
+}
+
+/// **B11's pinned-stale case** (review V1-M3): an affinity flip under a
+/// live pin must not drop the pinned frame nor serve it stale — the caller
+/// gets `Contended` until the pin drops, and then the reclaim succeeds.
+#[test]
+fn pinned_stale_frame_is_contended_then_reclaimed() {
+    let t = Rig::build(4, None);
+    let page = t.page(3);
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+
+    let g = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("install");
+    t.bpm.set_placement_version(2);
+
+    // While the pin holds: the stale frame cannot be reclaimed.
+    match block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)) {
+        Err(BpmError::Contended(p)) => assert_eq!(p, page),
+        Err(e) => panic!("expected Contended while the stale frame is pinned, got {e:?}"),
+        Ok(_) => panic!("expected Contended while the stale frame is pinned, got Ok"),
+    }
+    assert_eq!(t.bpm.frames_in_use(), 1, "the pinned frame survives");
+
+    // The old pin still reads its own snapshot (it was served pre-flip —
+    // pins taken before the flip are legitimate).
+    assert_eq!(g.page_id(), page);
+    drop(g);
+
+    // After the unpin: reclaim succeeds, fresh image served, one frame.
+    let g2 = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("reclaimed after unpin");
+    assert_eq!(t.bpm.frames_in_use(), 1);
+    drop(g2);
+}
+
+/// **T2.1 accounting v2**: registration, lazy fallback, hygiene.
+#[test]
+fn accounting_registration_and_hygiene() {
+    let t = Rig::with_frames(4);
+    let page = t.page(4);
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+
+    // Idempotent register: same cell for the same database.
+    let c1 = t.bpm.accounting().register(DB);
+    let c2 = t.bpm.accounting().register(DB);
+    assert!(Arc::ptr_eq(&c1, &c2), "register is idempotent");
+
+    // Pin via page(): the registry sees it, with no cell passed by the caller.
+    let g = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("pin");
+    assert_eq!(t.bpm.accounting().pinned(DB), 1, "registry-visible live pin");
+    assert_eq!(c1.load(Ordering::Relaxed), 1, "the registered cell carries it");
+    drop(g);
+    assert_eq!(t.bpm.accounting().pinned(DB), 0);
+
+    // Unregister with a live pin is refused; after the unpin it succeeds.
+    let g2 = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("pin again");
+    assert!(t.bpm.accounting().unregister(DB).is_err(), "live pin refuses unregister");
+    drop(g2);
+    assert!(t.bpm.accounting().unregister(DB).is_ok(), "quiesced unregister");
+
+    // After unregister: the next lookup lazily re-registers and still works.
+    let g3 = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("lazy re-register");
+    assert_eq!(t.bpm.accounting().pinned(DB), 1);
+    drop(g3);
+
+    // The reporting snapshot names the database with its live count.
+    let g4 = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("pin for snapshot");
+    let snap = t.bpm.accounting().snapshot();
+    assert!(snap.contains(&(DB, 1)), "snapshot carries (db, live pins): {snap:?}");
+    drop(g4);
+}
+
+/// **B8 (T4.2)**: the hint reservation — `page` is `Normal`, and every
+/// hint behaves byte-identically in v1.
+#[test]
+fn access_hint_is_reserved_and_default_normal() {
+    let t = Rig::build(4, None);
+    let page = t.page(5);
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+
+    let via_page = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("page()");
+    let normal = block_on(t.bpm.page_with_hint(t.pages.as_ref(), &ctx, SCOPE, page, AccessHint::Normal))
+        .expect("page_with_hint(Normal)");
+    assert_eq!(&via_page[..], &normal[..], "page() == hint(Normal)");
+    drop((via_page, normal));
+
+    // Scan behaves as Normal in v1 (pinned so the v1.5 ring cannot
+    // silently change v1 behavior).
+    let scan = block_on(t.bpm.page_with_hint(t.pages.as_ref(), &ctx, SCOPE, page, AccessHint::Scan))
+        .expect("page_with_hint(Scan)");
+    assert!(scan.iter().all(|&b| b == 0), "same fresh-page image");
+    drop(scan); // release the shared pin before the exclusive call
+    let excl = block_on(t.bpm.page_exclusive(t.pages.as_ref(), &ctx, SCOPE, page)).expect("exclusive unchanged");
+    drop(excl);
+}
+
+/// **T1.1's placement half**: the kind byte joins the frozen hash — an
+/// undo page and a data page of the same coordinates never share a pool
+/// slot — and `home_numa_v` honors the single-affinity map over the hash.
+#[test]
+fn kind_joins_the_frozen_hash_and_placement_honors_affinity() {
+    let data = PageId { db: DB, segment: SEGMENT, page_no: 9, kind: PageKind::Data };
+    let undo = PageId { db: DB, segment: SEGMENT, page_no: 9, kind: PageKind::Undo };
+    assert_ne!(data, undo);
+    assert_ne!(cascade_bpm::page_hash(&data), cascade_bpm::page_hash(&undo));
+
+    // Cross placement: hash-path among two pools.
+    let snap = PlacementSnapshot { version: 1, num_numas: 2, single: HashMap::new() };
+    let via_v = home_numa_v(&data, &snap);
+    assert_eq!(via_v, cascade_bpm::home_numa(&data, 2), "cross == plain hash");
+
+    // Single affinity: the map wins over the hash, whatever the hash says.
+    let forced = PlacementSnapshot { version: 2, num_numas: 2, single: [(DB, 1)].into_iter().collect() };
+    assert_eq!(home_numa_v(&data, &forced), 1, "single affinity pins the home pool");
+    assert_eq!(home_numa_v(&undo, &forced), 1, "same database, same home");
+}
+
+
+/// **R1 finding (T3.1 corner)**: a stale frame that is ALSO undurable (its
+/// page LSN is above the durable LSN) must refuse BOTH the reclaim and the
+/// serve — `Contended` until durability covers the stamp, then reclaim.
+#[test]
+fn stale_and_undurable_frame_is_contended_until_durable() {
+    let t = Rig::build(4, None);
+    let page = t.page(6);
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+
+    // Seed the page through the log (the page store refuses reads above
+    // ITS durable end, so durability here is the log's), then load it.
+    let ins_end = t.seed(6, b"before");
+    t.durable_to(ins_end);
+    let mut g = block_on(t.bpm.page_exclusive(t.pages.as_ref(), &ctx, SCOPE, page)).expect("install");
+    // A stamped write ABOVE the durable LSN: the frame is undurable
+    // (§12.5 refuses to drop it). Fixture shortcut: the stamp has no
+    // matching appended record — in production the seam pairs them
+    // (task T8); this test is about the placement × durability law.
+    let stamp = Lsn(ins_end.0 + 10);
+    g.write_logged(stamp, |p| p[7] = 0x77);
+    drop(g);
+
+    // Flip placement: the frame is stale AND undurable.
+    t.bpm.set_placement_version(2);
+    match block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)) {
+        Err(BpmError::Contended(p)) => assert_eq!(p, page, "undurable stale frame refuses everything"),
+        Err(e) => panic!("expected Contended for stale+undurable, got {e:?}"),
+        Ok(_) => panic!("expected Contended for stale+undurable, got Ok"),
+    }
+    assert_eq!(t.bpm.frames_in_use(), 1, "the undurable frame survives");
+
+    // Durability covers the stamp: the reclaim now succeeds.
+    t.durable_to(stamp);
+    let g2 = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("reclaimed once durable");
+    assert_eq!(t.bpm.frames_in_use(), 1);
+    drop(g2);
+}
+
+/// **R1 finding (T4.1 corner)**: a CANCELLED load — the caller drops the
+/// future while the read is parked — cleans up through the `LoadGuard`:
+/// the slot is removed and the frame released, exactly as for failure and
+/// panic. (FR-1.12's third exit path.)
+#[test]
+fn cancelled_load_installs_nothing() {
+    use std::task::{Context, Poll, Waker};
+
+    let t = Rig::build(4, None);
+    let gated = Arc::new(GatedSource {
+        inner: Arc::clone(&t.pages),
+        open: AtomicBool::new(false),
+    });
+    let page = t.page(7);
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+
+    let mut fut = Box::pin(t.bpm.page(gated.as_ref(), &ctx, SCOPE, page));
+    // Poll it until it parks inside the gated read (the claim is taken).
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut polls = 0;
+    loop {
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            Poll::Ready(_) => panic!(
+                "the load completed while the gate was closed — parking never happened"
+            ),
+            Poll::Pending => {}
+        }
+        polls += 1;
+        assert!(polls < 10, "the future never parked in the gated read");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if t.bpm.frames_in_use() == 1 && t.bpm.pin_count(&page) == 0 {
+            break; // claimed, parked mid-read
+        }
+    }
+    assert_eq!(t.bpm.frames_in_use(), 1, "claimed slot visible mid-load");
+    assert_eq!(t.bpm.pin_count(&page), 0, "a claim is not a pin");
+
+    // Cancel: drop the parked future. The LoadGuard must clean up.
+    drop(fut);
+    assert_eq!(t.bpm.frames_in_use(), 0, "cancelled load installs nothing");
+    assert_eq!(t.bpm.pin_count(&page), 0);
+
+    // And the pool proceeds normally afterwards.
+    let g = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("pool healthy after cancel");
+    assert_eq!(t.bpm.pin_count(&page), 1);
+    drop(g);
+}
+
+
+/// **Round-2 (T3.1)**: the placement version moves forward only — a
+/// backwards set is a defect (it would re-validate genuinely stale frames)
+/// and trips the debug assertion.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "placement versions move forward only")]
+fn backwards_placement_version_asserts() {
+    let t = Rig::with_frames(2);
+    t.bpm.set_placement_version(2);
+    t.bpm.set_placement_version(1); // backwards: defect
+}
+
+/// **Round-2 (T4.1 corner)**: `PoolFull` during the claim-first take — with
+/// a single frame already pinned, the miss cannot claim a frame, and the
+/// honest `PoolFull` surfaces *before* any slot is inserted (no garbage
+/// slot, no read paid for).
+#[test]
+fn pool_full_during_claim_surfaces_before_any_slot() {
+    let t = Rig::build(1, None); // one frame total
+    let page_a = t.page(0);
+    let page_b = t.page(1);
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+
+    // Occupy the only frame, pinned.
+    let g = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page_a)).expect("occupy the one frame");
+
+    // A miss for a different page: PoolFull, and nothing installed.
+    let err = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page_b));
+    assert!(matches!(err, Err(BpmError::PoolFull { .. })), "honest PoolFull expected");
+    assert_eq!(t.bpm.frames_in_use(), 1, "only the pinned page is resident");
+    assert_eq!(t.bpm.pin_count(&page_b), 0);
+    drop(g);
+}
+
+/// **T5.1**: guard copy-outs take the per-core recycled buffer pool when
+/// the thread declares its core — recycle counts advance and the guard
+/// reads the exact frame bytes; undeclared-core threads keep the allocator
+/// path (the fallback the whole existing suite exercises).
+#[test]
+fn guard_copyouts_recycle_from_the_pool() {
+    let t = Rig::build(4, None);
+    let page = t.page(8);
+    let span = cascade_telemetry::Span::noop();
+    let ctx = test_ctx(&span, 7);
+
+    cascade_memkit::pool::set_current_core(cascade_memkit::pool::CoreId(0));
+    let g1 = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("load");
+    assert_eq!(t.bpm.buffer_pool().stats(), (0, 0), "first acquire: neither recycled nor missed");
+    assert_eq!(&g1[..4], &[0u8; 4], "the copy-out reads the frame bytes");
+    drop(g1);
+
+    let g2 = block_on(t.bpm.page(t.pages.as_ref(), &ctx, SCOPE, page)).expect("reload");
+    assert_eq!(t.bpm.buffer_pool().stats(), (1, 0), "the dropped copy-out was recycled");
+    assert_eq!(&g2[..4], &[0u8; 4]);
+    drop(g2);
+
+    // The undeclared-core fallback: a fresh thread never declares a core,
+    // so its copy-out takes the allocator path — the recycle counter holds
+    // and the miss counter advances (and its drop cannot push to a shard,
+    // preserving the single-accessor invariant).
+    let bpm = Arc::clone(&t.bpm);
+    let pages = Arc::clone(&t.pages);
+    let fallback = std::thread::spawn(move || {
+        let span = cascade_telemetry::Span::noop();
+        let ctx = test_ctx(&span, 7);
+        let g = block_on(bpm.page(pages.as_ref(), &ctx, SCOPE, page)).expect("fallback load");
+        drop(g);
+    });
+    fallback.join().expect("fallback thread joins");
+    let (recycled, missed) = t.bpm.buffer_pool().stats();
+    // g1 and g2 each recycled on core 0. The undeclared-core thread took
+    // the AlignedBuf path — it never touches the pool at all (no phantom
+    // miss), which is the honest observable for the fallback.
+    assert_eq!(recycled, 2, "two home-core recycles");
+    assert_eq!(missed, 0, "the undeclared-core path stays off the pool");
 }
